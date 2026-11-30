@@ -11,8 +11,17 @@ import numpy as np
 import pytest
 
 import g2rins
-from g2rins.chem_resource import atom_mass, atomic_masses, chirality_codes, isotope_masses
-from g2rins.exception import ChiralityNotApplied, InconsistentChiralityClass, UnknownIsotopeMass
+from g2rins.chem_resource import (
+    atom_mass,
+    atomic_masses,
+    chirality_codes,
+    isotope_masses,
+)
+from g2rins.exception import (
+    ChiralityNotApplied,
+    InconsistentChiralityClass,
+    UnknownIsotopeMass,
+)
 
 LEFT_CONNECTOR = re.compile(r"\[<[^\]]*\]")
 RIGHT_CONNECTOR = re.compile(r"\[>[^\]]*\]")
@@ -120,6 +129,23 @@ def _assert_chain_is_the_written_isomer(units, mw, alternatives=()):
 )
 def test_sampled_chain_is_the_written_isomer(unit, mw):
     _assert_chain_is_the_written_isomer([unit], mw)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("{[] [<][C@H](F)[>]; [<][H]; [>][H] []}|uniform(140,140)|", "FC[C@@H](F)[C@@H](F)CF"),
+        ("{[] [<]C[C@H]([>1])[>2]; [>][H]; [<1]Br, [<2]I []}|uniform(225,245)|", "C[C@H](Br)I"),
+        ("{[] [<]C[C@@H]([>1])[>2]; [>][H]; [<1]Br, [<2]I []}|uniform(225,245)|", "C[C@@H](Br)I"),
+        ("{[] [<]C[C@H]([>2])[>1]; [>][H]; [<1]Br, [<2]I []}|uniform(225,245)|", "C[C@@H](Br)I"),
+        ("{[] [<][C@](F)([>1])[>2]; [>][H]; [<1]Br, [<2]I []}|uniform(240,260)|", "F[C@@H](Br)I"),
+        ("{[] [<1][C@](F)([>2])[>3]; [>1][H]; [<2]Br, [<3]I []}|uniform(240,260)|", "F[C@@H](Br)I"),
+    ],
+)
+def test_sampled_isomer_at_atom_with_multiple_connectors(text, expected):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ChiralityNotApplied)
+        assert _canonical(_sample(text)) == expected
 
 
 def test_two_alternating_units_keep_their_own_configuration():

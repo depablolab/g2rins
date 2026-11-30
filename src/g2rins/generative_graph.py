@@ -1423,9 +1423,10 @@ class GraphCreator:
             except KeyError:
                 pass
 
-        # Written degree of each atom: its distinct bond ranks (alternative connectors share one) plus the bracket H count.
+        # In the parsed graph each connector is still attached directly to its atom.
+        # Count distinct written positions here because alternative bonds can share a rank.
         ranks_at_node = defaultdict(set)
-        for u, v, d in graph.edges(data=True):
+        for u, v, d in self._partial_graph.g.edges(data=True):
             if _CHIRAL_NEIGHBOR_RANK_NAME in d and str(d.get(_BOND_TYPE_NAME, "")) != ".":
                 ranks_at_node[u].add(d[_CHIRAL_NEIGHBOR_RANK_NAME][0])
                 ranks_at_node[v].add(d[_CHIRAL_NEIGHBOR_RANK_NAME][1])

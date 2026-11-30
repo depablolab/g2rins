@@ -3965,24 +3965,30 @@ class EnsembleCreator:
         A split-atom phantom already is the connection star, while a real
         connection atom receives a new star. Bond ids deliberately remain on
         placeholder nodes in the generative graph and its JSON export. Internal
-        placeholders without a bond id cannot bond and are omitted. A new star
+        placeholders without a bond id cannot bond and are omitted. Each star
         bond takes the neighbor rank of the inter-unit bond it stands in for, so
         a chiral connection atom keeps its configuration (rank 0 when no map is given).
         """
         origin_rank = origin_rank or {}
         star_graph = unit_graph.copy()
+        star_ranks = {}
         for node, data in unit_graph.nodes(data=True):
             bond_id = origin_bond_id.get(data["origin_idx"])
             if bond_id is not None:
-                # Use the converter's offset from connection indices to maps.
                 if _is_connector_placeholder(data):
-                    star_graph.nodes[node]["connection"] = bond_id - _ATOM_MAP_OFFSET
+                    star_node = node
                 else:
                     star_node = ("star", node)
-                    star_graph.add_node(star_node, **{"atomic_num": 0, _AROMATIC_NAME: False, "charge": 0, "connection": bond_id - _ATOM_MAP_OFFSET})
-                    star_graph.add_edge(node, star_node, **{_BOND_TYPE_NAME: 1, _AROMATIC_NAME: False, _CHIRAL_NEIGHBOR_RANK_NAME: [origin_rank.get(data["origin_idx"], 0), 0]})
+                    star_graph.add_node(star_node, **{"atomic_num": 0, _AROMATIC_NAME: False, "charge": 0})
+                    star_graph.add_edge(node, star_node, **{_BOND_TYPE_NAME: 1, _AROMATIC_NAME: False})
+                star_graph.nodes[star_node]["connection"] = bond_id - _ATOM_MAP_OFFSET
+                star_ranks[star_node] = origin_rank.get(data["origin_idx"], 0)
             elif _is_connector_placeholder(data):
                 star_graph.remove_node(node)
+        # RDKit reads ranks in edges() order. The connector's rank belongs to the atom opposite the star.
+        for u, v, edge in star_graph.edges(data=True):
+            if u in star_ranks or v in star_ranks:
+                edge[_CHIRAL_NEIGHBOR_RANK_NAME] = [star_ranks.get(v, 0), star_ranks.get(u, 0)]
         return star_graph
 
     @staticmethod
@@ -4250,9 +4256,11 @@ class EnsembleCreator:
         origin_bond_id = {str(node): bond_id for node, bond_id in labels.bond_id.items()}
         origin_endpoint = {origin: f"{origin_unit_id[origin]}.{bond_id}" for origin, bond_id in origin_bond_id.items()}
         origin_rank = {}  # neighbor rank, at the connection atom, of its inter-unit bond
-        for u, _v, d in self._generative_graph.edges(data=True):
+        for u, v, d in self._generative_graph.edges(data=True):
             if not d[_STATIC_NAME]:
-                origin_rank.setdefault(str(u), d.get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[0])
+                u_rank, v_rank = d.get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])
+                origin_rank.setdefault(str(u), u_rank)
+                origin_rank.setdefault(str(v), v_rank)
         origin_node = {str(node): node for node in self._generative_graph.nodes}
 
         # The public unit representation is validated against the immutable

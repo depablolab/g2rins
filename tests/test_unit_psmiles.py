@@ -113,6 +113,24 @@ def test_hyperbranched_unit_psmiles_uses_placeholders_as_stars(text, reference, 
     _assert_public_unit_contract(creator, result)
 
 
+@pytest.mark.parametrize(
+    ("unit", "expected"),
+    [
+        ("[<][C@H](F)[>]", "F[C@H]([*:1])[*:2]"),
+        ("[<][C@H]([>])F", "F[C@@H]([*:1])[*:2]"),
+        ("[<][C@@H]([>])F", "F[C@H]([*:1])[*:2]"),
+    ],
+)
+def test_unit_psmiles_preserves_stereo_at_split_atom(unit, expected):
+    result = _create_one(f"{{[] {unit}; [<][H]; [>][H] []}}|uniform(140,140)|")
+    assert result.units["R0"]["psmiles"] == expected
+
+
+def test_unit_psmiles_uses_incoming_connector_ranks_on_terminator():
+    result = _create_one("{[] [<]CC([>1])C[>]; [>][H]; [<][C@H]([<1])F []}|uniform(250,250)|")
+    assert result.units["T0"]["psmiles"] == "F[C@@H]([*:1])[*:2]"
+
+
 @pytest.mark.parametrize("text", [PEI, PARTNERLESS_REPEAT], ids=["active-sites", "inactive-site"])
 def test_unit_star_renderer_does_not_mutate_sampled_snapshot(text):
     creator = _make_creator(text)
