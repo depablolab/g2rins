@@ -2489,24 +2489,32 @@ class EnsembleCreator:
         A nested stochastic object draws its target molecular weight below the
         target of its parent.  The overlapped mass is the probability that a
         free draw of the nested distribution exceeds a draw of the parent's.
+        Every nested object is compared with its immediate parent.
         """
+        # An object whose units are all nested objects holds no node of its own, so every adjacent pair of a node's tree is registered.
         parent_of = {}
         for _node, data in self._generative_graph.nodes(data=True):
-            child, parent = data["stochastic_id_tree"][:2]
-            if child >= 0 and parent >= 0:
-                parent_of[int(child)] = int(parent)
+            tree = [int(level) for level in data["stochastic_id_tree"] if level >= 0]
+            for child, parent in zip(tree, tree[1:], strict=False):
+                parent_of[child] = parent
 
         distributions = self._distributions
         # A private generator keeps the check out of the random stream of the chains.
         rng = np.random.default_rng(0)
         draws = {}
         for sto_gen_id in sorted({*parent_of, *parent_of.values()}):
-            draws[sto_gen_id] = np.array([distributions[sto_gen_id].draw_mw(rng) for _ in range(_NESTED_OVERLAP_DRAWS)])
+            try:
+                draws[sto_gen_id] = np.array([distributions[sto_gen_id].draw_mw(rng) for _ in range(_NESTED_OVERLAP_DRAWS)])
+            except (NotImplementedError, RuntimeError, TypeError, ValueError, OverflowError):
+                # A distribution that cannot draw is left to fail where it did before, when a chain asks it for a target.
+                continue
 
         for child, parent in sorted(parent_of.items()):
+            if child not in draws or parent not in draws:
+                continue
             overlapped_mass = float(np.mean(draws[child][:, None] > draws[parent]))
             if overlapped_mass > _NESTED_OVERLAP_THRESHOLD:
-                warnings.warn(TruncatedNestedDistribution(str(distributions[child]), str(distributions[parent]), overlapped_mass), stacklevel=2)
+                warnings.warn(TruncatedNestedDistribution(str(distributions[child]), str(distributions[parent]), overlapped_mass, child, parent), stacklevel=2)
 
     def _find_provably_dead_construction_states(self):
         """Find ``(unit, consumed entry)`` states that must hit zero support.

@@ -480,19 +480,28 @@ class DiscardedSamplingPaths(G2RINSWarning):
 
 
 class TruncatedNestedDistribution(G2RINSWarning):
-    """The distribution of a nested stochastic object reaches above the targets of its parent."""
+    """The distribution of a nested stochastic object overlaps that of its parent.
 
-    def __init__(self, inner, outer, overlapped_mass):
+    ``inner`` and ``outer`` are the two distributions as written, ``inner_id``
+    and ``outer_id`` the stochastic object ids that key
+    ``EnsembleCreator.get_distributions()`` and the ensemble output, and
+    ``overlapped_mass`` the share of independent draws from the two declared
+    distributions in which the nested draw exceeds the parent's.
+    """
+
+    def __init__(self, inner, outer, overlapped_mass, inner_id, outer_id):
         self.inner = inner
         self.outer = outer
         self.overlapped_mass = overlapped_mass
-        Warning.__init__(self, inner, outer, overlapped_mass)
+        self.inner_id = inner_id
+        self.outer_id = outer_id
+        Warning.__init__(self, inner, outer, overlapped_mass, inner_id, outer_id)
 
     def __str__(self):
         return (
-            f"The distribution {self.inner} is likely to be truncated by the parent distribution {self.outer}. "
-            f"About {self.overlapped_mass:.0%} of its probability mass lies above the parent's target molecular weight. "
-            "In the generated ensemble, the molecular weights of the nested object are likely to be biased towards lower values."
+            f"Stochastic object {self.inner_id} with the distribution {self.inner} is nested in stochastic object {self.outer_id} with the distribution {self.outer}. "
+            f"In independent draws from the declared distributions, the nested target exceeds the parent target about {self.overlapped_mass:.0%} of the time. "
+            "Applying the parent limit can truncate the nested distribution or leave no valid nested target."
         )
 
 
