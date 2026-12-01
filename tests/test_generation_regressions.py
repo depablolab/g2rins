@@ -2468,6 +2468,21 @@ CAPROLACTONE_LACTIDE_MULTIBLOCK = "{[] [<]{[>] [<]C(=O)CCCCCO[>];; [<]}|poisson(
 ETHYLENE_PROPYLENE = "{[] [<]CC[>]%s, [<]CC(C)[>]%s; ; [<][H] []}|%s|"
 # Polystyrene grown by ATRP from a methoxy-PEG 750 2-bromoisobutyrate macroinitiator.
 PEG_MACROINITIATOR_POLYSTYRENE = "{[] [<]CC(c1ccccc1)[>]; {[] [<]CCO[>]; CO[>]; [<]}|poisson(750)|C(=O)C(C)(C)[>]; [<]Br []}|poisson(2500)|"
+# PEO-b-PHEMA-b-PtBA by three consecutive polymerization steps (Jin et al., Soft Matter 2011, 7, 11194): every law is that of the chain grown so far.
+ABC_TRIBLOCK = "{[] [<]CC([>])C(=O)OC(C)(C)C; {[] [<]CC([>])(C)C(=O)OCCO; {[] [<]CCO[>]; CO[>]; [<]}|poisson(3000)|CCOC(=O)C(C)(C)[>]; [<]}|poisson(6000)|[>]; [<]Br []}|poisson(10000)|"
+# PEO-PPO-PEO triblocks: poly(ethylene oxide) grown from both ends of a poly(propylene oxide) block of about 7 units (the
+# paper's model triblock, 440 and 2200 g/mol) and of about 70 units (Pluronic P123, 4080 and 5800 g/mol).
+# Filled with the Mn of the central block and the Mn of the whole chain.
+PLURONIC = "{[] [<]CCO[>]; {[] [<]CC(C)O[>]; O([>])[>]; [<]}|poisson(%s)|[>]; [<][H] []}|poisson(%s)|"
+# PMMA grown by free-radical polymerization from a methoxy-PEG 2000 macro-azo initiator (4-cyanopentanoate link), about 50 units.
+PEG_AZO_MACROINITIATOR_PMMA = "{[] [<]CC(C)(C(=O)OC)[>]; {[] [<]CCO[>]; CO[>]; [<]}|poisson(2000)|C(=O)CCC(C)(C#N)[>]; [<][H] []}|flory_schulz(0.02)|"
+# Poly(PEG methyl ether methacrylate) grown by ATRP from a methoxy-PEG 2000 2-bromoisobutyrate macroinitiator: about 20 backbone
+# units, each with a methoxy-PEG side chain of about nine ethylene oxide units.
+PEG_MACROINITIATOR_PEG_METHACRYLATE_BRUSH = "{[] [<]CC(C)(C(=O)O{[>] [<]CCO[>];; [<]}|poisson(400)|C)[>]; {[] [<]CCO[>]; CO[>]; [<]}|poisson(2000)|C(=O)C(C)(C)[>]; [<]Br []}|poisson(12000)|"
+# PMMA grown by ATRP in one pot from ethyl 2-bromoisobutyrate and from a methoxy-PEG 5000 2-bromoisobutyrate macroinitiator, about 74 units.
+PMMA_FROM_TWO_INITIATORS = "{[] [<]CC(C)(C(=O)OC)[>]; CCOC(=O)C(C)(C)[>], {[] [<]CCO[>]; CO[>]; [<]}|poisson(5000)|C(=O)C(C)(C)[>]; [<]Br []}|poisson(10000)|"
+# mPEG 2000 in a poly(propylene oxide) diblock that is given 2300 g/mol, too close to the block: 11% of the block's draws exceed the diblock's.
+OVERLAPPING_PEG_PPO_DIBLOCK = "{[] [<]CC(C)O[>]; {[] [<]CCO[>]; CO[>]; [<]}|gauss(2000.0, 200.0)|[>]; [<][H] []}|poisson(2300.0)|"
 # Poly(dimethylsiloxane) from the anionic ring-opening of D3: n-butyl start, trimethylsilyl end.
 PDMS = "CCCC{[>] [<][Si](C)(C)O[>];;[<]}|poisson(2000)|[Si](C)(C)C"
 
@@ -2535,24 +2550,19 @@ def test_last_repeat_unit_keeps_the_atoms_after_its_nested_object():
         assert sum(1 for atom in molecule.GetAtoms() if atom.GetSymbol() == "Br") == 1
 
 
-def test_linker_of_a_macroinitiator_is_no_repeat_unit(count_law_draws):
+def test_linker_of_a_macroinitiator_is_no_repeat_unit():
     """The atoms between a nested initiator and the first repeat unit belong to the chain
     start. Polystyrene grown by ATRP from a methoxy-PEG 750 2-bromoisobutyrate macroinitiator
-    holds the styrene units drawn for it, and its end-group mass is that of the PEG block,
-    the isobutyrate linker (70.091 g/mol) and Br. Counted as the first repeat unit, the
-    linker left every chain one styrene short of its draw and the end groups one styrene
-    short of their mass (795.843 g/mol)."""
+    binds the mass of one styrene per repeat unit, and its end-group mass is that of the PEG
+    block, the isobutyrate linker (70.091 g/mol) and Br. Counted as the first repeat unit, the
+    linker left the end groups one styrene short of their mass (795.843 g/mol). The chains
+    themselves grow to the mass of the drawn count (see
+    test_poisson_object_grown_from_a_nested_object_reaches_the_mass_of_its_count)."""
     ensemble_creator = _quiet_creator(PEG_MACROINITIATOR_POLYSTYRENE)
     unit_mass, end_mass = ensemble_creator._count_law_bindings[0]
     assert unit_mass == pytest.approx(104.152, abs=0.005)
     assert end_mass == pytest.approx(750.0 + 70.091 + 79.904, abs=0.01)
-    phenyl = Chem.MolFromSmarts("c1ccccc1")
-    for seed in range(25):
-        count_law_draws.clear()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
-        assert len(molecule.GetSubstructMatches(phenyl)) == _outer_draw(count_law_draws), f"seed {seed}"
+    assert ensemble_creator.get_distributions()[0].mean_mw() == pytest.approx(2500.0)
 
 
 def test_count_law_unit_placed_in_three_pieces_binds_its_own_mass(count_law_draws):
@@ -3239,7 +3249,7 @@ COUNT_KEPT_CASES = [
     # Four-arm star PEG from pentaerythritol, and hyperbranched polyethylenimine from ammonia: several ports grow at once.
     pytest.param("{[] [<]CCO[>]; C(CO[>])(CO[>])(CO[>])CO[>]; [<][H] []}|poisson(2000)|", id="four-arm-star-peg"),
     pytest.param("{[] [<]CCN([>])[>]; N[>]; [<][H] []}|poisson(1500)|", id="hyperbranched-polyethylenimine"),
-    # A nested object inside the repeat unit, and one that starts the chain.
+    # A nested object inside the repeat unit, and one that starts the chain (the polystyrene grown from it has no count to hold).
     pytest.param(PEG_METHACRYLATE_BRUSH % ("poisson(400)", "poisson(10000)"), id="peg-methacrylate-brush"),
     pytest.param(PEG_MACROINITIATOR_POLYSTYRENE, id="peg-macroinitiator"),
     # Nested objects as the repeat units, alternating from one start.
@@ -3297,6 +3307,143 @@ def test_object_entered_from_outside_builds_the_drawn_units(count_law_draws):
             mol_graph = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed))
         silicon = sum(1 for _node, data in mol_graph.nodes(data=True) if data.get("atomic_num") == 14)
         assert silicon - 1 == _outer_draw(count_law_draws), f"seed {seed}"  # the end group holds one silicon
+
+
+# String, the Poisson objects whose chains all start from a nested object, and the chains to sample.
+GROWN_FROM_A_NESTED_OBJECT_CASES = [
+    pytest.param(ABC_TRIBLOCK, {0, 1}, 8, id="abc-triblock"),
+    pytest.param(PLURONIC % ("440", "2200"), {0}, 25, id="peo-ppo-peo-model-triblock"),
+    pytest.param(PEG_MACROINITIATOR_POLYSTYRENE, {0}, 25, id="peg-macroinitiator"),
+    # A user mistake, kept for the limit it shows: the nested target is cut at the target of its parent.
+    pytest.param(OVERLAPPING_PEG_PPO_DIBLOCK, {0}, 40, id="overlapping-peg-ppo-diblock"),
+]
+
+
+@pytest.mark.parametrize(("smi", "grown_from_nested", "chains"), GROWN_FROM_A_NESTED_OBJECT_CASES)
+def test_poisson_object_grown_from_a_nested_object_reaches_the_mass_of_its_count(monkeypatch, smi, grown_from_nested, chains):
+    """The law of a Poisson object whose chains all start from a nested object, and whose repeat
+    units hold no nested object, is that of everything grown up to its level. Its nested
+    initiator differs in mass from chain to chain, so the chain is grown to the molecular
+    weight of the count drawn for it, as under a mass law: it ends within
+    one repeat unit of that target (or with the single unit a chain holds at least), and the
+    target limits the one of the nested object. Stopped on the count of its own units instead,
+    the whole chain added the spread of its blocks: the PEO-b-PHEMA-b-PtBA triblock had a
+    dispersity of 1.010 where poisson(10000) gives 1.005, and the lengths of its PEO and PHEMA
+    blocks lost their correlation (0.00 for -0.51). Every other count-law object in the string
+    still holds the count drawn for it."""
+    ensemble_creator = _quiet_creator(smi)
+    assert set(ensemble_creator._count_law_bindings) - ensemble_creator._counted_units.count_stopped == grown_from_nested
+    trackers = _tracked_instances(monkeypatch)
+    for seed in range(chains):
+        trackers.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            mol_graph = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed))
+        molecule = _sanitized_molecule(mol_graph)
+        tracker = trackers[-1]
+        target_mass, built_mass = tracker.sto_atom_id_expected_molw, tracker.sto_atom_id_actual_molw
+        for instance, sto_gen_id in tracker._stochastic_atom_id_to_gen_id.items():
+            parents = tracker.parent_map.get(instance, [])
+            if parents and tracker._stochastic_atom_id_to_gen_id[parents[-1]] in grown_from_nested:
+                assert target_mass[instance] <= target_mass[parents[-1]], f"seed {seed}, instance {instance}"
+            if sto_gen_id in grown_from_nested:
+                assert tracker.target_units(instance) is None
+                unit_mass = ensemble_creator._count_law_bindings[sto_gen_id][0]
+                assert abs(built_mass[instance] - target_mass[instance]) < unit_mass or tracker.placed_units(instance) <= 1, f"seed {seed}, instance {instance}"
+                if not parents:
+                    assert built_mass[instance] == pytest.approx(Descriptors.MolWt(molecule), abs=0.01)
+            elif tracker.target_units(instance) is not None:
+                assert tracker.placed_units(instance) == max(tracker.target_units(instance), 1), f"seed {seed}, instance {instance}"
+
+
+def test_poisson_blocks_grown_from_a_nested_block_follow_the_law_of_the_whole_chain():
+    """Pluronic P123, poly(ethylene oxide) grown from both ends of a poly(propylene oxide) block
+    of 4080 g/mol to 5800 g/mol in all: poisson(5800) is the law of the whole chain, with the
+    spread of its 39 ethylene oxide units (275 g/mol), whatever the central block weighs, so a
+    chain with a heavy central block holds fewer ethylene oxide units. With the ethylene oxide
+    units counted on their own, the whole chain also carried the spread of the central block
+    (483 g/mol): 556 g/mol in all, and no correlation between the two."""
+    ensemble_creator = _quiet_creator(PLURONIC % ("4080", "5800"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble = ensemble_creator.create_ensemble(n_samples=50, output_format="smiles", ensemble_info=True, seed=3)
+    whole = np.asarray(ensemble.mol_weights[0], dtype=float)
+    central = np.asarray(ensemble.mol_weights[1], dtype=float)
+    assert len(whole) == len(central) == 50
+    law = ensemble_creator.get_distributions()[0]
+    law_spread = np.sqrt(law.mean_count()) * 44.053
+    assert law_spread == pytest.approx(275.0, abs=1.0)
+    assert abs(whole.mean() - 5800.0) < 4 * law_spread / np.sqrt(len(whole)), f"Mn {whole.mean():.0f} g/mol"
+    assert 0.7 * law_spread < whole.std(ddof=1) < 1.4 * law_spread, f"spread {whole.std(ddof=1):.0f} g/mol"
+    # The tracked masses are those of the molecules returned.
+    assert [Descriptors.MolWt(Chem.MolFromSmiles(chain)) for chain in ensemble.chains] == pytest.approx(whole, abs=0.05)
+    assert np.corrcoef(central, whole - central)[0, 1] < -0.6
+
+
+def test_flory_schulz_object_grown_from_a_nested_object_holds_its_drawn_count(count_law_draws):
+    """A flory_schulz law is one of the object's own repeat units, so the object stops on its
+    count also where its chains start from a nested object. PMMA grown from a methoxy-PEG 2000
+    macro-azo initiator holds the methyl methacrylate units drawn for it, in one block. Grown
+    to the mass of the count instead, a chain whose target the PEG block had already met got a
+    second PMMA block or none: 11 second blocks and 7 chains without a methacrylate unit in
+    600 chains."""
+    ensemble_creator = _quiet_creator(PEG_AZO_MACROINITIATOR_PMMA)
+    assert ensemble_creator._counted_units.count_stopped == set(ensemble_creator._count_law_bindings) == {0, 1}
+    methacrylate = Chem.MolFromSmarts("[$([CX4][CH3])]C(=O)O[CH3]")  # one per unit, the hydrogen-capped last one included
+    for seed in range(40):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        assert [sto_gen_id for sto_gen_id, _units in count_law_draws].count(0) == 1, f"seed {seed}"
+        assert len(molecule.GetSubstructMatches(methacrylate)) == _outer_draw(count_law_draws), f"seed {seed}"
+
+
+def test_brush_grown_from_a_nested_object_keeps_the_methyl_end_of_every_side_chain(count_law_draws):
+    """A repeat unit that carries a nested object is finished on a level that reached its count
+    (test_last_repeat_unit_keeps_the_atoms_after_its_nested_object), so a Poisson object with
+    such units stops on its count also where its chains start from a nested object. In a
+    poly(PEG methyl ether methacrylate) brush grown from a methoxy-PEG 2000 macroinitiator the
+    backbone holds the methacrylate units drawn for it and every side chain ends in its methyl
+    group. Grown to the mass of the count instead, 48 of 100 chains had a side chain whose
+    methyl end was replaced by the end group of the backbone."""
+    ensemble_creator = _quiet_creator(PEG_MACROINITIATOR_PEG_METHACRYLATE_BRUSH)
+    assert ensemble_creator._counted_units.count_stopped == set(ensemble_creator._count_law_bindings) == {0, 1, 2}
+    ester = Chem.MolFromSmarts("[CX3](=O)[OX2]")
+    methyl_ether = Chem.MolFromSmarts("[CH3][OX2][CH2]")
+    for seed in range(12):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        side_chains = len(molecule.GetSubstructMatches(ester)) - 1  # the linker of the macroinitiator holds one ester
+        assert side_chains == _outer_draw(count_law_draws), f"seed {seed}"
+        assert len(molecule.GetSubstructMatches(methyl_ether)) == side_chains + 1, f"seed {seed}"  # the PEG block starts with one more
+        assert sum(1 for atom in molecule.GetAtoms() if atom.GetSymbol() == "Br") == 1, f"seed {seed}"
+
+
+def test_chains_from_a_small_and_a_nested_initiator_hold_the_drawn_count_alike(count_law_draws):
+    """An object that starts from a small initiator in some chains and from a nested object in
+    the others stops on its count in both. PMMA grown in one pot from ethyl 2-bromoisobutyrate
+    and from a methoxy-PEG 5000 macroinitiator, poisson(10000): every chain holds the methyl
+    methacrylate units drawn for it, about 74, whichever initiator it started from. Grown to
+    the mass of the count instead, the chains of the two kinds differed by the PEG block: 99.6
+    units from the small initiator and 49.3 from the macroinitiator in 200 chains."""
+    ensemble_creator = _quiet_creator(PMMA_FROM_TWO_INITIATORS)
+    assert ensemble_creator._counted_units.count_stopped == set(ensemble_creator._count_law_bindings) == {0, 1}
+    methacrylate = Chem.MolFromSmarts("[$([CX4][CH3])]C(=O)O[CH3]")
+    ethylene_oxide = Chem.MolFromSmarts("[CH2][OX2][CH2]")
+    units = {True: [], False: []}  # with and without the PEG block
+    for seed in range(30):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        placed = len(molecule.GetSubstructMatches(methacrylate))
+        assert placed == _outer_draw(count_law_draws), f"seed {seed}"
+        units[molecule.HasSubstructMatch(ethylene_oxide)].append(placed)
+    assert min(len(units[True]), len(units[False])) >= 8
+    assert abs(np.mean(units[True]) - np.mean(units[False])) < 10, f"{np.mean(units[True]):.1f} and {np.mean(units[False]):.1f} units"
 
 
 def test_count_law_parent_sets_no_mass_budget_for_nested_units():

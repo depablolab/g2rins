@@ -281,22 +281,40 @@ def test_warn_truncated_nested_distribution_for_every_distribution(nested, paren
 
 
 @pytest.mark.parametrize(
-    ("nested", "parent"),
+    ("nested", "parent", "overlapped_mass"),
     [
-        # mPEG 2000 in a poly(propylene oxide) diblock of 2300 and of 2500 g/mol: 10% and 7% of the mPEG draws exceed the diblock's.
-        ("gauss(2000.0, 200.0)", "poisson(2300.0)"),
-        ("poisson(2000.0)", "poisson(2500.0)"),
+        # mPEG 2000 in a poly(propylene oxide) diblock of 2300 and of 2500 g/mol: 11% and 7% of the mPEG draws exceed the diblock's.
+        ("gauss(2000.0, 200.0)", "poisson(2300.0)", 0.11),
+        ("poisson(2000.0)", "poisson(2500.0)", 0.07),
     ],
 )
-def test_no_nested_overlap_warning_under_a_count_law_parent(nested, parent):
-    """A parent that stops on a repeat-unit count sets no limit for its nested objects, so a nested distribution that reaches above it is not truncated."""
-    assert _nested_overlap_warnings(NESTED_PAIR_SMI.format(nested=nested, parent=parent)) == []
+def test_warn_nested_overlap_under_a_poisson_parent_grown_from_the_nested_object(nested, parent, overlapped_mass):
+    """A Poisson parent whose chains all start from the nested object grows to the molecular weight drawn from its law:
+    that target limits the nested one, so the pair is compared like a pair of mass laws."""
+    (warning,) = _nested_overlap_warnings(NESTED_PAIR_SMI.format(nested=nested, parent=parent))
+    assert (warning.inner, warning.outer) == (f"|{nested}|", f"|{parent}|")
+    assert warning.overlapped_mass == pytest.approx(overlapped_mass, abs=0.03)
 
 
 def test_no_nested_overlap_warning_under_a_flory_schulz_parent():
-    """A flory_schulz parent stops on a repeat-unit count as a poisson parent does: mPEG 2000 with a short poly(propylene oxide) block,
-    23% of its draws above the diblock's. Not how such a block is made (flory_schulz is a step-growth law): the rule covers both count laws."""
+    """A flory_schulz parent stops on its repeat-unit count, also where its chains start from the nested object, and sets no limit:
+    mPEG 2000 with a short poly(propylene oxide) block, 23% of its draws above the diblock's, is not reported.
+    Not how such a block is made (flory_schulz is a step-growth law): the rule is the one of the law, not of the chemistry."""
     assert _nested_overlap_warnings(NESTED_PAIR_SMI.format(nested="gauss(2000.0, 300.0)", parent="flory_schulz(0.2)")) == []
+
+
+# Nested objects as the repeat units of their parent: caprolactone blocks (object 1) and lactide blocks (object 2) grown from benzyl alcohol.
+NESTED_BLOCKS_SMI = "{{[] [<]{{[>] [<]C(=O)CCCCCO[>];; [<]}}|{nested}|[>], [<]{{[>] [<]C(=O)C(C)O[>];; [<]}}|{nested}|[>]; c1ccccc1CO[>]; [<][H] []}}|{parent}|"
+
+
+@pytest.mark.parametrize("parent", ["poisson(2500.0)", "flory_schulz(0.2)"])
+def test_no_nested_overlap_warning_under_a_parent_that_stops_on_a_count(parent):
+    """A parent that stops on a repeat-unit count sets no limit for its nested objects, so a nested distribution that reaches
+    above it is not truncated. A multiblock of 2000 g/mol blocks whose chain is given 2500 g/mol, or five blocks on average
+    by step growth: the chain holds the blocks drawn for it, each with its own target. Under gauss(2500, 300) both blocks are
+    reported, 16% of their draws above the chain's."""
+    assert len(_nested_overlap_warnings(NESTED_BLOCKS_SMI.format(nested="gauss(2000.0, 400.0)", parent="gauss(2500.0, 300.0)"))) == 2
+    assert _nested_overlap_warnings(NESTED_BLOCKS_SMI.format(nested="gauss(2000.0, 400.0)", parent=parent)) == []
 
 
 # Three levels: an mPEG block (object 2) in a poly(propylene oxide) diblock (object 1) in a poly(butylene oxide) chain (object 0).
@@ -308,9 +326,10 @@ NESTED_TRIPLE_SMI = "{{[] [<]CC(CC)O[>]; {{[] [<]CC(C)O[>]; {{[] [<]CCO[>]; CO[>
     [
         # Exact overlap of the mPEG block with the diblock: 15.9%. None of its draws exceeds the whole chain's.
         ("gauss(2000.0, 400.0)", "gauss(2500.0, 300.0)", "gauss(8000.0, 800.0)", [(2, 1)]),
-        # The diblock stops on a count, so the mPEG block has no limit: it is not compared with the whole chain either,
-        # although 13% of its draws exceed the chain's. The user mistake: the chain is given little more than the diblock.
-        ("gauss(2000.0, 300.0)", "poisson(2300.0)", "gauss(2400.0, 200.0)", [(1, 0)]),
+        # The diblock has a Poisson law and starts from the mPEG block, so it grows to its drawn mass and limits the block: both pairs
+        # are reported (34% and 19%). The mPEG block is not compared with the whole chain, although 13% of its draws exceed the
+        # chain's. The user mistake: the chain is given little more than the diblock.
+        ("gauss(2000.0, 300.0)", "poisson(2300.0)", "gauss(2400.0, 200.0)", [(1, 0), (2, 1)]),
     ],
 )
 def test_nested_overlap_compares_the_immediate_parent_only(inner, middle, outer, pairs):
