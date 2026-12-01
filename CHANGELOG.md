@@ -4,6 +4,11 @@ Notable, user-visible changes to G²RINS. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- Unit pSMILES stars keep the bond order of their connection, as sequence stubs already do. Every star was single-bonded, so a connection written with `=` or `#` gave the unit hydrogens that no chain has: `[<]=CC=[>]` rendered as `C(C[*:2])[*:1]` (two CH2 groups) although its chains are polyenes. Stars, including split-atom placeholders, now bond at the order of their site's junctions, so that unit renders as `[*:1]=CC=[*:2]` and `C#[>]` as `C#[*:1]`. A connector written without a bond symbol whose partners bond at different orders keeps a single bond. Star bonds stay non-aromatic, so aromatic ring-to-ring junctions render as before.
+- Unit pSMILES export now also validates each real atom's element and hydrogen count against the template.
+
 ## [1.1.0] - 2026-10-05
 
 ### Breaking changes
