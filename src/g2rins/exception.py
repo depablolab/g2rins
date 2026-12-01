@@ -328,6 +328,67 @@ class UndershootSnapshotMissed(G2RINSWarning):
         return f"{self._MESSAGE} Token: {self.token}"
 
 
+class CountLawUnresolved(G2RINSWarning):
+    """A count law (poisson, flory_schulz) could not be converted to molecular
+    weights because no repeat unit of its stochastic object can ever be placed;
+    its counts are read in g/mol and the sampler reports the dead decision itself."""
+
+    _MESSAGE = "No repeat unit of this stochastic object can be placed, so the mean repeat-unit mass " "behind its count law is undefined and the drawn counts are read in g/mol."
+
+    def __init__(self, token=None):
+        self.token = token
+        super().__init__(token)
+        Warning.__init__(self, self._MESSAGE)
+
+    def __str__(self):
+        if self.token is None:
+            return self._MESSAGE
+        return f"{self._MESSAGE} Token: {self.token}"
+
+
+class CountLawBelowEndGroups(G2RINSWarning):
+    """A count law (poisson) asks for no more mass than the end groups of its
+    stochastic object carry; it is read with zero repeat units and the sampler
+    builds the shortest chains it can."""
+
+    def __init__(self, end_group_mass, token=None):
+        self.token = token
+        self.end_group_mass = end_group_mass
+        super().__init__(token)
+        Warning.__init__(self, end_group_mass, token)
+
+    def __str__(self):
+        message = (
+            f"This count law asks for no more mass than the end groups of its stochastic object carry ({self.end_group_mass:.1f} g/mol), "
+            "so it is read with zero repeat units and the sampler builds the shortest chains it can."
+        )
+        if self.token is None:
+            return message
+        return f"{message} Token: {self.token}"
+
+
+class CountLawFitNotConverged(G2RINSWarning):
+    """The end-group mass estimated for a stochastic object of a string with a
+    count law (poisson, flory_schulz) did not settle; the last estimate is used,
+    so the masses bound to the count laws that depend on it are approximate."""
+
+    def __init__(self, end_group_mass, next_end_group_mass, token=None):
+        self.token = token
+        self.end_group_mass = end_group_mass
+        self.next_end_group_mass = next_end_group_mass
+        super().__init__(token)
+        Warning.__init__(self, end_group_mass, next_end_group_mass, token)
+
+    def __str__(self):
+        message = (
+            f"The end-group mass of this stochastic object did not converge (last estimates {self.end_group_mass:.3f} and "
+            f"{self.next_end_group_mass:.3f} g/mol); {self.end_group_mass:.3f} g/mol is used and the bound count-law masses are approximate."
+        )
+        if self.token is None:
+            return message
+        return f"{message} Token: {self.token}"
+
+
 class ForcedOvershootNoBoundary(G2RINSWarning):
     """A final explicit undershoot remained impossible because no valid
     owner-level boundary existed below the target.
