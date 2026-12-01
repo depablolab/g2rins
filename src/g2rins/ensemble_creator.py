@@ -4,7 +4,9 @@
 import concurrent.futures
 import copy
 import functools
+import itertools
 import json
+import math
 import multiprocessing.spawn
 import os
 import pickle
@@ -30,6 +32,7 @@ from .distribution import CountLaw, StochasticDistribution
 from .exception import (
     AllZeroSamplingWeights,
     CountLawBelowEndGroups,
+    CountLawFitNotConverged,
     CountLawUnresolved,
     DeadSamplingPath,
     DiscardedSamplingPaths,
@@ -210,10 +213,236 @@ def _unit_mass(generative_graph, unit_nodes, ports):
     return mass
 
 
-def _bind_count_laws(generative_graph, distributions, static_components, node_to_component, start_weights):
+# Consecutive repeat-unit counts over which a count law's end-group mass is averaged, and the passes its fit may take.
+_COUNT_LAW_FIT_WINDOW = 64
+_COUNT_LAW_FIT_PASSES = 60
+# Most iterations the long-run unit frequencies of a growing chain may take to settle.
+_COUNT_LAW_STATIONARY_STEPS = 4000
+# Most combinations of growth paths one chain start is told apart into.
+_COUNT_LAW_PATH_COMBINATIONS = 64
+
+
+def _split_starts_by_growth_path(starts, matrix, first_states):
+    """Tell chain starts apart by the growth path each of their open ports ends on.
+
+    ``matrix[i, j]`` is the expected number of states ``j`` that a placed state ``i`` grows
+    next, and ``first_states(port)`` gives the states one open port of a start places first.
+    A lineage is the run of states that follows one port for as long as every state opens
+    exactly one port and is part of no set of states that grows for ever. It ends at the
+    first state that is part of such a set, opens several ports, or opens none. The growth
+    path of that end is the sets of states growing for ever that it leads to; none means the
+    chain dies out there. A chain is on one path per port, and paths that differ do not mix:
+    a mean over them lets the path that branches set the long-run frequencies whatever its
+    share, and counts in the chains the sampler rejects because they stop growing.
+
+    A start whose ports each end on one path is returned as it is, and so is one whose
+    chains all grow in single file without dying: the mean over its paths is exact there.
+    Any other start is replaced by one start per combination of paths, with the share of the
+    start times the probability of the combination, and under ``"vector"`` its first states
+    given the combination. A state a lineage passes before its path is decided is copied
+    once per path, with the transitions it has given that the lineage reaches the path.
+
+    Returns the starts, the matrix extended by the copies, and for every added row the state
+    it copies.
+    """
+    n_states = len(matrix)
+    if not n_states or not any(alternative["open"] and "state" not in alternative for alternative in starts):
+        return starts, matrix, []
+    row_sums = matrix.sum(axis=1)
+    graph = nx.DiGraph()
+    graph.add_nodes_from(range(n_states))
+    graph.add_edges_from((int(source), int(target)) for source, target in zip(*np.nonzero(matrix > 0), strict=True))
+    lasting = {}  # state -> the set of states it grows for ever in, named by its first state
+    for members in nx.strongly_connected_components(graph):
+        members = sorted(members)
+        if len(members) == 1 and not matrix[members[0], members[0]] > 0:
+            continue
+        if float(np.max(np.abs(np.linalg.eigvals(matrix[np.ix_(members, members)])))) >= 1.0 - 1e-9:
+            lasting.update(dict.fromkeys(members, members[0]))
+    in_file = [state not in lasting and abs(float(row_sums[state]) - 1.0) <= 1e-9 for state in range(n_states)]
+    reached_from = {}
+
+    def reached(state):
+        if state not in reached_from:
+            reached_from[state] = frozenset({state, *nx.descendants(graph, state)})
+        return reached_from[state]
+
+    def path_of(state):
+        return frozenset(lasting[other] for other in reached(state) if other in lasting)
+
+    copies = {}  # (state, path) -> {state or (state, path): weight}: the transitions of a state given that its lineage reaches the path
+    paths_of = {}
+
+    def port_paths(port):
+        """Growth paths one open port ends on, each with its probability and the first states given
+        it; None when there is one path only or the lineage cannot be followed."""
+        if port in paths_of:
+            return paths_of[port]
+        paths_of[port] = None
+        first = np.asarray(first_states(port), dtype=float)
+        if abs(float(first.sum()) - 1.0) > 1e-9:
+            return None
+        seen = set()
+        frontier = [int(state) for state in np.flatnonzero(first > 0)]
+        while frontier:
+            state = frontier.pop()
+            if state in seen:
+                continue
+            seen.add(state)
+            if in_file[state]:
+                frontier.extend(int(target) for target in np.flatnonzero(matrix[state] > 0))
+        passing = sorted(state for state in seen if in_file[state])
+        ends = sorted(state for state in seen if not in_file[state])
+        paths = sorted({path_of(end) for end in ends}, key=sorted)
+        if len(paths) < 2:
+            return None
+        chances = {}  # path -> {state: probability that a lineage at the state reaches the path}
+        try:
+            among = np.eye(len(passing)) - matrix[np.ix_(passing, passing)]
+            for path in paths:
+                onto = matrix[np.ix_(passing, [end for end in ends if path_of(end) == path])].sum(axis=1)
+                chance = dict(zip(passing, (float(value) for value in np.linalg.solve(among, onto)), strict=True)) if passing else {}
+                chance.update({end: 1.0 if path_of(end) == path else 0.0 for end in ends})
+                chances[path] = chance
+        except np.linalg.LinAlgError:
+            return None
+        if not all(math.isfinite(value) for chance in chances.values() for value in chance.values()):
+            return None
+        undecided = {state for state in passing if sum(chances[path][state] > 1e-12 for path in paths) > 1}
+        found = []
+        for path in paths:
+            chance = chances[path]
+            probability = float(sum(first[state] * chance[state] for state in sorted(seen)))
+            if probability <= 1e-12:
+                continue
+            for state in sorted(undecided):
+                if chance[state] > 1e-12 and (state, path) not in copies:
+                    copies[state, path] = {
+                        ((int(target), path) if int(target) in undecided else int(target)): float(matrix[state, target]) * chance[int(target)] / chance[state]
+                        for target in np.flatnonzero(matrix[state] > 0)
+                        if chance[int(target)] > 1e-12
+                    }
+            given = {((state, path) if state in undecided else state): float(first[state]) * chance[state] / probability for state in sorted(seen) if first[state] > 0 and chance[state] > 1e-12}
+            found.append((path, probability, given))
+        paths_of[port] = found if len(found) > 1 else None
+        return paths_of[port]
+
+    split = []  # per start: None, or its (share, first states) per combination of paths
+    for alternative in starts:
+        split.append(None)
+        if not alternative["open"] or "state" in alternative:
+            continue
+        ports = {}  # the paths of a port, as (probability, first states) each -> ports that have exactly these paths
+        dies = False
+        states_reached = set()
+        for port, multiplicity in alternative["open"].items():
+            first = np.asarray(first_states(port), dtype=float)
+            for state in np.flatnonzero(first > 0):
+                states_reached |= reached(int(state))
+            found = port_paths(port)
+            if found is not None and multiplicity <= 1.0 + 1e-9:
+                options, number = [(probability, {key: multiplicity * value for key, value in given.items()}) for _path, probability, given in found], 1
+            elif found is not None and abs(multiplicity - round(multiplicity)) <= 1e-9:
+                options, number = [(probability, given) for _path, probability, given in found], int(round(multiplicity))
+            else:
+                found = None
+                options, number = [(1.0, {int(state): float(multiplicity * first[state]) for state in np.flatnonzero(first > 0)})], 1
+            dies = dies or (found is not None and any(not path for path, _probability, _given in found))
+            alike = tuple(
+                (probability, tuple(sorted(given.items(), key=lambda item: (item[0][0], sorted(item[0][1])) if isinstance(item[0], tuple) else (item[0], [-1])))) for probability, given in options
+            )
+            ports[alike] = ports.get(alike, 0) + number
+        branches = sum(alternative["open"].values()) > 1.0 + 1e-9 or any(row_sums[state] > 1.0 + 1e-9 for state in states_reached)
+        # Ports with the same paths are interchangeable: what matters is how many of them are on each path.
+        if (
+            all(len(options) == 1 for options in ports)
+            or not (branches or dies)
+            or math.prod(math.comb(number + len(options) - 1, number) for options, number in ports.items()) > _COUNT_LAW_PATH_COMBINATIONS
+        ):
+            continue
+        choices = []
+        for options, number in ports.items():
+            choices.append([])
+            for chosen in itertools.combinations_with_replacement(range(len(options)), number):
+                probability = float(math.factorial(number))
+                given = {}
+                for index in range(len(options)):
+                    on_path = chosen.count(index)
+                    probability *= options[index][0] ** on_path / math.factorial(on_path)
+                    for key, value in options[index][1]:
+                        if on_path:
+                            given[key] = given.get(key, 0.0) + on_path * value
+                choices[-1].append((probability, given))
+        combinations = []
+        for combination in itertools.product(*choices):
+            share = alternative["share"]
+            given = {}
+            for probability, part in combination:
+                share *= probability
+                for key, value in part.items():
+                    given[key] = given.get(key, 0.0) + value
+            combinations.append((share, given))
+        split[-1] = combinations
+
+    if not any(split):
+        return starts, matrix, []
+    used = {}
+    frontier = [key for combinations in split if combinations for _share, given in combinations for key in given if isinstance(key, tuple)]
+    while frontier:
+        key = frontier.pop()
+        if key not in used:
+            used[key] = None
+            frontier.extend(target for target in copies[key] if isinstance(target, tuple))
+    used = {key: n_states + offset for offset, key in enumerate(sorted(used, key=lambda key: (key[0], sorted(key[1]))))}
+    extended = np.zeros((n_states + len(used), n_states + len(used)))
+    extended[:n_states, :n_states] = matrix
+    for key, index in used.items():
+        for target, weight in copies[key].items():
+            extended[index, used[target] if isinstance(target, tuple) else target] += weight
+    told_apart = []
+    for alternative, combinations in zip(starts, split, strict=True):
+        if not combinations:
+            told_apart.append(alternative)
+            continue
+        for share, given in combinations:
+            vector = np.zeros(len(extended))
+            for key, value in given.items():
+                vector[used[key] if isinstance(key, tuple) else key] += value
+            told_apart.append({**alternative, "share": share, "vector": vector})
+    return told_apart, extended, [key[0] for key in used]
+
+
+class _CountedUnits:
+    """Which placed units count as one repeat unit of which stochastic object: the rule the
+    count-law estimate and the sampler share, so a drawn count means the same in both.
+
+    ``trees`` gives every node's stochastic objects, innermost first. ``carried`` maps an
+    object to the nested objects that ride with one of its repeat units, ``uncounted_nodes``
+    are the entry nodes of pieces that ride with a unit as well, ``count_stopped`` the objects
+    whose instances stop on a drawn repeat-unit count, and ``repeat_unit_nodes`` the nodes a
+    chain can start at without an initiator. The template is immutable, so sampling snapshots
+    share it instead of copying it.
+    """
+
+    def __init__(self, trees, carried, uncounted_nodes, count_stopped, repeat_unit_nodes):
+        self.trees = trees
+        self.carried = carried
+        self.uncounted_nodes = uncounted_nodes
+        self.count_stopped = count_stopped
+        self.repeat_unit_nodes = repeat_unit_nodes
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+def _bind_count_laws(generative_graph, distributions, static_components, node_to_component, start_weights, repeat_unit_start_weights=None):
     """Bind every count law (poisson, flory_schulz) to the mean repeat-unit mass
     and the end-group mass of its stochastic object, both estimated from the
-    generative graph; returns ``{sto_gen_id: (repeat_unit_mass, end_group_mass)}``.
+    generative graph; returns ``{sto_gen_id: (repeat_unit_mass, end_group_mass)}``,
+    the sequence offsets ``{sto_gen_id: offset}`` (what the repeat units of a
+    chain weigh beyond their count times the repeat-unit mass, where the chain
+    grows in single file; zero otherwise) and the :class:`_CountedUnits` rule
+    the sampler stops its counts by (None without a count law).
 
     Each object is read as a growth chain over (unit, entry port) states: from
     a placed unit every other port picks its next unit with the sampler's rule
@@ -237,10 +466,20 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
     mass, and a nested object without exits rides with the unit carrying it.
     A nested object is placed wherever growth enters it, through any unit it
     holds at any depth, and also when it follows itself.
+
+    A chain starts at one alternative and stays on the path it opens, so every
+    start alternative is grown on its own and the results are combined with
+    the start probabilities. Without an initiator and with nothing entering
+    from outside, a chain starts at a repeat unit with all its ports open,
+    with the sampler's start probabilities (``repeat_unit_start_weights``,
+    per starting node). The end-group mass is the chain mass minus count times
+    slope, averaged over the counts the law draws; a chain holds at least the
+    one repeat unit the sampler places before it can stop.
     """
     if not any(isinstance(distribution, CountLaw) for distribution in distributions):
-        return {}
+        return {}, {}, None
     nodes = generative_graph.nodes
+    repeat_unit_start_weights = {} if repeat_unit_start_weights is None else repeat_unit_start_weights
 
     def level_tree(node):
         return [int(level) for level in nodes[node]["stochastic_id_tree"]]
@@ -289,9 +528,13 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
         level_total[level] = level_total.get(level, 0.0) + weight
     start_share = {key: weight / level_total[key[0]] for key, weight in start_share.items() if level_total[key[0]] > 0}
 
+    uncounted_nodes = set()  # entry nodes of unit pieces that ride with a repeat unit instead of being one
+    carried = {}  # object -> nested objects that ride with one of its repeat units
+    count_stopped = set()  # objects whose count law is resolved: their instances stop on the drawn count
     mean_mass = {}  # object -> expected mass of one instance
     exposed = {}  # object -> {port: expected open ports that continue outside the object}
     bindings = {}
+    offsets = {}  # object -> sequence offset of its count law
 
     def bind_object(sto_id):
         """Bind the law of one stochastic object, its nested objects already bound."""
@@ -355,13 +598,76 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
                 return node_to_component[port] in entered_units
             return ("child", level) in states
 
-        # Ports open before the first unit: the ports of the initiator the chain starts at
-        # (an initiator unit, or the ports a nested initiator exposes, each alternative
-        # with its start probability), or the single port an outside unit enters by.
-        initial_open = {}
+        def opens(port):
+            """Whether the sampler opens the port: without a positive weight it neither grows nor gets an end group."""
+            return float(nodes[port]["gen_weight"]) > 0
+
+        # A declared repeat unit that carries a nested object reaches the chain in pieces: the
+        # atoms growth enters first, the nested object, and the atoms its exit continues into.
+        # Only the first piece is a repeat unit of the count. A nested object entered by its own
+        # edge from a unit of this level rides with that unit, and so does a piece that only
+        # such objects enter; a nested object entered at this level is a repeat unit itself.
+        # The atoms that follow a nested initiator (the linker of a macroinitiator) ride with the
+        # chain start in the same way: nothing but that nested object enters them.
+        placed_children = set()
+        carried_children = set()
+        for u, edges in out_edges.items():
+            for v, data in edges:
+                level = branch(v)
+                if level in children and entry_weight(u, v, data) > 0:
+                    if int(data[_EDGE_STOCHASTIC_ID_NAME]) == level and branch(u) == sto_id:
+                        carried_children.add(level)
+                    else:
+                        placed_children.add(level)
+        carried_children -= placed_children
+
+        def classify_ports(kind, mass, port_multiplicities):
+            """Mass of a placed state and the ports it opens: those that grow further and those that only cap or exit."""
+            emitting = {}
+            quiet = {}
+            for port, multiplicity in port_multiplicities:
+                if not opens(port):
+                    continue
+                targets = growth_targets(port)
+                total = sum(weight for _v, weight in targets)
+                if not targets:
+                    quiet[port] = quiet.get(port, 0.0) + multiplicity
+                    continue
+                if kind == "unit" and all(branch(v) in children and not exposed.get(branch(v)) for v, _w in targets):
+                    # A port that only grows nested objects without exits carries them as side arms.
+                    mass += sum(weight / total * mean_mass[branch(v)] for v, weight in targets)
+                    continue
+                emitting[port] = emitting.get(port, 0.0) + multiplicity
+            return mass, emitting, quiet
+
+        state_mass = []
+        created_emitting = []  # ports a placed state opens that grow further
+        created_quiet = []  # ports a placed state opens that only cap or exit
+        counted = []  # 1 for a state that is one repeat unit of this object, 0 for a piece riding with one
+        for (kind, key), _index in states.items():
+            if kind == "unit":
+                unit = node_to_component[key]
+                mass, emitting, quiet = classify_ports(kind, masses[unit], [(port, 1.0) for port in ports[unit] if port != key])
+                rides = all(branch(port) in children and branch(port) not in placed_children for port in sources_of[kind, key])
+            else:
+                mass, emitting, quiet = classify_ports(kind, mean_mass[key], list(exposed.get(key, {}).items()))
+                rides = key in carried_children
+            state_mass.append(mass)
+            created_emitting.append(emitting)
+            created_quiet.append(quiet)
+            counted.append(0.0 if rides else 1.0)
+        if not any(counted):
+            counted = [1.0] * len(counted)
+        uncounted_nodes.update(key for (kind, key), index in states.items() if kind == "unit" and not counted[index])
+        carried[sto_id] = frozenset(carried_children)
+
+        # Start alternatives: a chain of this object starts at ONE of them. An initiator unit opens
+        # its ports, a nested initiator the ports it exposes, an outside unit the single port it
+        # enters by. Each alternative is grown on its own and the results are combined with the
+        # start probabilities, so a path that branches cannot outweigh the share of chains on it.
+        alternatives = {}
         port_total = {}
         outside_total = 0.0
-        initiator_masses = {}
         for state in states:
             for port, weight in sources_of[state].items():
                 if is_chain_source(port):
@@ -370,68 +676,58 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
                 level = branch(port)
                 if level == sto_id:
                     key = ("unit", node_to_component[port])
-                    initial_open[port] = start_share.get((sto_id, key), 0.0)
-                    initiator_masses[key] = masses[key[1]]
+                    alternative = alternatives.setdefault(key, {"share": start_share.get((sto_id, key), 0.0), "open": {}, "mass": masses[key[1]], "quiet": {}})
+                    alternative["open"][port] = 1.0
                 elif level in children:
                     key = ("child", level)
-                    initial_open[port] = start_share.get((sto_id, key), 0.0) * exposed.get(level, {}).get(port, 0.0)
-                    initiator_masses[key] = mean_mass[level]
+                    alternative = alternatives.setdefault(key, {"share": start_share.get((sto_id, key), 0.0), "open": {}, "mass": mean_mass[level], "quiet": {}})
+                    alternative["open"][port] = exposed.get(level, {}).get(port, 0.0)
                 else:
-                    initial_open[port] = initial_open.get(port, 0.0) + weight
+                    alternative = alternatives.setdefault(("outside", port), {"share": 0.0, "open": {port: 1.0}, "mass": 0.0, "quiet": {}})
+                    alternative["share"] += weight
                     outside_total += weight
-        for port in initial_open:
-            if branch(port) is None:
-                initial_open[port] /= outside_total
-        initiator_mass = sum(start_share.get((sto_id, key), 0.0) * mass for key, mass in initiator_masses.items())
-
-        def opens(port):
-            """Whether the sampler opens the port: without a positive weight it neither grows nor gets an end group."""
-            return float(nodes[port]["gen_weight"]) > 0
-
-        initial_open = {port: count for port, count in initial_open.items() if opens(port)}
-        initial_quiet = {}  # ports of the starting initiator unit that only cap or exit: nothing grows from them, so they never close
-        for key in initiator_masses:
+        for key, alternative in alternatives.items():
+            if key[0] == "outside":
+                alternative["share"] /= outside_total
+            alternative["open"] = {port: count for port, count in alternative["open"].items() if count > 0 and opens(port)}
             if key[0] == "unit":
-                for port in ports[key[1]]:
-                    if opens(port) and not growth_targets(port):
-                        initial_quiet[port] = start_share.get((sto_id, key), 0.0)
+                # Ports of the starting initiator unit that only cap or exit: nothing grows from them, so they never close.
+                alternative["quiet"] = {port: 1.0 for port in ports[key[1]] if opens(port) and not growth_targets(port)}
+        starts = [alternative for alternative in alternatives.values() if alternative["share"] > 0]
 
-        n_units = len(states)
-        state_mass = np.zeros(n_units)
-        created_emitting = [{} for _ in range(n_units)]  # ports a placed unit opens that grow further
-        created_quiet = [{} for _ in range(n_units)]  # ports a placed unit opens that only cap or exit
-        for (kind, key), index in states.items():
-            if kind == "unit":
-                unit = node_to_component[key]
-                mass = masses[unit]
-                port_multiplicities = [(port, 1.0) for port in ports[unit] if port != key]
-            else:
-                mass = mean_mass[key]
-                port_multiplicities = list(exposed.get(key, {}).items())
-            for port, multiplicity in port_multiplicities:
-                if not opens(port):
-                    continue
-                targets = growth_targets(port)
-                total = sum(weight for _v, weight in targets)
-                if not targets:
-                    created_quiet[index][port] = created_quiet[index].get(port, 0.0) + multiplicity
-                    continue
-                if kind == "unit" and all(branch(v) in children and not exposed.get(branch(v)) for v, _w in targets):
-                    # A port that only grows nested objects without exits carries them as side arms.
-                    mass += sum(weight / total * mean_mass[branch(v)] for v, weight in targets)
-                    continue
-                created_emitting[index][port] = created_emitting[index].get(port, 0.0) + multiplicity
-            state_mass[index] = mass
+        # Nothing opens this object (no initiator, nothing outside enters it): its chains start at
+        # a repeat unit. The start unit is placed with ALL its ports open, and each candidate has
+        # the sampler's own start probability, so the scale of the molar amounts cancels.
+        start_state = {}
+        if not any(alternative["open"] for alternative in starts):
+            candidates = sorted(entered_units)
+            shares = [sum(float(repeat_unit_start_weights.get(node, 0.0)) for node in units[unit]) for unit in candidates]
+            if sum(shares) <= 0:
+                shares = [molar(units[unit][0], sto_id) for unit in candidates]
+            if sum(shares) > 0:
+                starts = []
+                for unit, share in zip(candidates, shares, strict=True):
+                    if share <= 0:
+                        continue
+                    mass, emitting, quiet = classify_ports("unit", masses[unit], [(port, 1.0) for port in ports[unit]])
+                    start_state[unit] = len(state_mass)
+                    state_mass.append(mass)
+                    created_emitting.append(emitting)
+                    created_quiet.append(quiet)
+                    counted.append(1.0)
+                    starts.append({"share": share / sum(shares), "open": {}, "mass": 0.0, "quiet": {}, "state": start_state[unit]})
 
         # A port fires with its draw weight relative to the heaviest growing port, else it waits; a single growing port is a forced draw.
+        n_units = len(state_mass)
         firing = {}
-        if sum(initial_open.values()) > 1.0 + 1e-9 or any(sum(created.values()) > 1.0 + 1e-9 for created in created_emitting):
-            draw_weight = {port: float(nodes[port]["gen_weight"]) for created in (initial_open, *created_emitting) for port in created}
+        if any(sum(alternative["open"].values()) > 1.0 + 1e-9 for alternative in starts) or any(sum(created.values()) > 1.0 + 1e-9 for created in created_emitting):
+            draw_weight = {port: float(nodes[port]["gen_weight"]) for created in (*(alternative["open"] for alternative in starts), *created_emitting) for port in created}
             heaviest = max(draw_weight.values())
             firing = {port: weight / heaviest for port, weight in draw_weight.items() if weight < heaviest}
         waiting_state = {port: n_units + offset for offset, port in enumerate(firing)}  # a zero-mass state per slower port
         n_states = n_units + len(waiting_state)
-        state_mass = np.pad(state_mass, (0, len(waiting_state)))
+        state_mass = np.asarray(state_mass + [0.0] * len(waiting_state), dtype=float)
+        counted = np.asarray(counted + [0.0] * len(waiting_state), dtype=float)  # waits are not units
         created_emitting += [{port: 1.0} for port in waiting_state]
         created_quiet += [{} for _ in waiting_state]
         matrix = np.zeros((n_states, n_states))
@@ -444,40 +740,168 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
                 if port in waiting_state:
                     matrix[index, waiting_state[port]] += multiplicity * (1.0 - firing[port])
 
+        def start_vector(alternative):
+            """States a chain is in after its first generation, given the alternative it starts at."""
+            if "vector" in alternative:
+                return alternative["vector"].copy()
+            vector = np.zeros(n_states)
+            if "state" in alternative:
+                vector[alternative["state"]] = 1.0
+                return vector
+            for state, index in states.items():
+                for port, weight in sources_of[state].items():
+                    count = alternative["open"].get(port, 0.0)
+                    if count and not is_chain_source(port):
+                        vector[index] += count * firing.get(port, 1.0) * weight / port_total[port]
+            for port, index in waiting_state.items():
+                vector[index] += alternative["open"].get(port, 0.0) * (1.0 - firing[port])
+            return vector
+
+        # A port of a chain start can lead to several growth paths (a linear and a branching one,
+        # or one that dies out), and a chain is on ONE of them per port. The mean over them is no
+        # chain: the path that branches would set the long-run frequencies whatever its share, and
+        # a path that dies holds no chain the sampler keeps. Such a start is told apart into the
+        # chains of each path, with the probability of entering it.
+        starts, matrix, copied = _split_starts_by_growth_path(starts, matrix, lambda port: start_vector({"open": {port: 1.0}}))
+        waits = np.zeros(n_states, dtype=bool)
+        waits[list(waiting_state.values())] = True
+        if copied:
+            state_mass = np.concatenate([state_mass, state_mass[copied]])
+            counted = np.concatenate([counted, counted[copied]])
+            waits = np.concatenate([waits, waits[copied]])
+            created_emitting += [created_emitting[index] for index in copied]
+            created_quiet += [created_quiet[index] for index in copied]
+            n_states = len(matrix)
+
         def cap_mass(port):
-            """Expected mass of the end group this level attaches to an open port."""
+            """Expected mass an open port of this level ends with: the end group the level attaches to
+            it, or, when no level has an end group for it, the hydrogens its atom takes instead of the bond."""
             total = 0.0
             mass = 0.0
+            capped_elsewhere = False
             for v, data in out_edges.get(port, []):
                 weight = float(data[_TERMINATION_NAME])
-                if weight > 0 and int(data[_EDGE_STOCHASTIC_ID_NAME]) == sto_id:
+                if weight <= 0:
+                    continue
+                if int(data[_EDGE_STOCHASTIC_ID_NAME]) == sto_id:
                     weight *= molar(v, sto_id)
                     total += weight
                     mass += weight * masses[node_to_component[v]]
-            return mass / total if total > 0 else 0.0
+                else:
+                    capped_elsewhere = True
+            if total > 0:
+                return mass / total
+            if capped_elsewhere:
+                return 0.0
+            unit = node_to_component[port]
+            other_ports = {other: order for other, order in ports[unit].items() if other != port}
+            return max(_unit_mass(generative_graph, units[unit], other_ports) - masses[unit], 0.0)
 
         def leaves(port):
             """Whether an open port continues outside this object (to a unit outside it, or by a transition of an enclosing object) instead of being capped here."""
             return any(float(data[_TRANSITION_NAME]) > 0 and (branch(v) is None or int(data[_EDGE_STOCHASTIC_ID_NAME]) not in inside) for v, data in out_edges.get(port, []))
 
-        # Slope: mass a further repeat unit adds, from the long-run state frequencies
-        # (averaged normalized power iteration) and the ports it leaves to be capped.
-        slope = 0.0
-        if n_states:
-            v0 = np.zeros(n_states)
-            for state, index in states.items():
-                for port, weight in sources_of[state].items():
-                    if not is_chain_source(port):
-                        v0[index] += initial_open.get(port, 0.0) * firing.get(port, 1.0) * weight / port_total[port]
-            for port, index in waiting_state.items():
-                v0[index] += initial_open.get(port, 0.0) * (1.0 - firing[port])
-            if v0.sum() <= 0:
-                for (kind, key), index in states.items():
-                    v0[index] = molar(key, sto_id) if kind == "unit" else 1.0
-            if v0.sum() <= 0:
-                v0 = np.ones(n_states)
+        port_ends = {}
+        ports_in_progress = set()
+
+        def settle(port):
+            """Mass one open port adds once the level has stopped, the caps in that mass, and the outside
+            exits. The sampler still finishes the units it placed: a nested object a unit carries is
+            grown, and so are the atoms that follow it when its exit leads nowhere else. Any other
+            port is capped here or exposed."""
+            if port in port_ends:
+                return port_ends[port]
+            mass = 0.0
+            caps = 0.0
+            exits = {}
+            share = 0.0
+            targets = growth_targets(port)
+            if targets and port not in ports_in_progress:
+                ports_in_progress.add(port)
+                total = sum(weight for _v, weight in targets)
+                indices = [states[state_of(v)] for v, _weight in targets]
+                only_rides = all(not counted[index] for index in indices)
+                for (v, weight), index in zip(targets, indices, strict=True):
+                    if not (branch(v) in carried_children or only_rides):
+                        continue
+                    part = weight / total
+                    share += part
+                    mass += part * state_mass[index]
+                    for created in (created_emitting[index], created_quiet[index]):
+                        for next_port, multiplicity in created.items():
+                            next_mass, next_caps, next_exits = settle(next_port)
+                            mass += part * multiplicity * next_mass
+                            caps += part * multiplicity * next_caps
+                            for exit_port, count in next_exits.items():
+                                exits[exit_port] = exits.get(exit_port, 0.0) + part * multiplicity * count
+                ports_in_progress.discard(port)
+            rest = 1.0 - share
+            if rest > 1e-12:
+                if leaves(port):
+                    exits[port] = exits.get(port, 0.0) + rest
+                else:
+                    cap = rest * cap_mass(port)
+                    mass += cap
+                    caps += cap
+            if port not in ports_in_progress:
+                port_ends[port] = (mass, caps, exits)
+            return mass, caps, exits
+
+        # Pieces and nested objects that ride with a repeat unit are placed with it, whenever that is.
+        riding = np.flatnonzero((counted == 0) & ~waits)
+        placed_apart = np.setdiff1d(np.arange(n_states), riding)
+
+        def stationary_frequencies(vector):
+            """Long-run state frequencies of a chain that keeps growing, from the state mix it has reached.
+
+            They are the stationary vector of the generation matrix, which is also what the
+            sampler's growth of one open port at a time settles on. Each iterate keeps the chain
+            as it stands next to its next generation (the same stationary vector), so it settles
+            on a cycle of units too: whole generations alternate for ever there, and their average
+            weighs a generation by its turn in the cycle instead of by the units in it. A piece
+            that rides with a repeat unit is folded into that unit first: the sampler finishes
+            every unit it placed, so a growing chain holds each such piece once per unit and not
+            the smaller share of the pieces already placed at any one time."""
+            folded = False
+            reduced, current = matrix, vector
+            if riding.size and placed_apart.size:
+                among_riding = np.eye(riding.size) - matrix[np.ix_(riding, riding)]
+                try:
+                    onward = np.linalg.solve(among_riding, matrix[np.ix_(riding, placed_apart)])  # from a riding piece to the next states placed apart
+                    start = vector[placed_apart] + vector[riding] @ onward
+                    folded = bool(np.all(np.isfinite(onward))) and float(start.sum()) > 0
+                except np.linalg.LinAlgError:
+                    folded = False
+                if folded:
+                    reduced = matrix[np.ix_(placed_apart, placed_apart)] + matrix[np.ix_(placed_apart, riding)] @ onward
+                    current = start / start.sum()
+            for _ in range(_COUNT_LAW_STATIONARY_STEPS):
+                grown = current @ reduced
+                growth = grown.sum()
+                if growth <= 0:
+                    break
+                following = grown + growth * current
+                following /= following.sum()
+                settled = float(np.abs(following - current).sum()) < 1e-13
+                current = following
+                if settled:
+                    break
+            if not folded:
+                return current
+            frequencies = np.zeros(n_states)
+            frequencies[placed_apart] = current
+            frequencies[riding] = np.linalg.solve(among_riding.T, current @ matrix[np.ix_(placed_apart, riding)])
+            return frequencies
+
+        def long_run_slope(v0):
+            """Mass a further repeat unit adds on the path a start vector opens, caps included, and the
+            caps in that mass, from the long-run state frequencies (the stationary vector of the
+            generation matrix); 0 if nothing grows. The third value says whether the path keeps
+            growing: one that dies out gives the frequencies of its short run."""
+            if not n_states or v0.sum() <= 0:
+                return 0.0, 0.0, False
+            lasts = False
             frequency = np.zeros(n_states)
-            tail = np.zeros(n_states)
             vector = v0 / v0.sum()
             if waiting_state:
                 # Waiting slows the chain down by the smallest firing rate: run it that many times longer first, by squaring.
@@ -487,18 +911,31 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
                     jump /= jump.max()
                 ahead = vector @ jump
                 vector = ahead / ahead.sum() if ahead.sum() > 0 else vector
-            for step in range(400):
+            # Whole generations first: they shed one-time units, and a chain that dies out keeps the visits of its short run.
+            for _ in range(200):
                 frequency += vector
-                if step >= 200:
-                    tail += vector
                 vector = vector @ matrix
                 total = vector.sum()
                 if total <= 0:
                     break
                 vector /= total
-            # The second half sheds one-time units; a chain that dies out early keeps the full run.
-            frequency = tail if tail.sum() > 0 else frequency
-            frequency /= frequency[:n_units].sum()  # per placed unit: waits are not units
+            else:
+                # Each generation above is scaled to one, so a path that dies out by chance (a unit that
+                # repeats or ends) never runs dry there. It keeps growing only if the states it reaches
+                # hold a set that renews itself: a growth factor of one or more.
+                reached = v0 > 0
+                while True:
+                    wider = reached | ((reached.astype(float) @ (matrix > 0)) > 0)
+                    if np.array_equal(wider, reached):
+                        break
+                    reached = wider
+                reached = np.flatnonzero(reached)
+                lasts = float(np.max(np.abs(np.linalg.eigvals(matrix[np.ix_(reached, reached)])))) >= 1.0 - 1e-9
+                frequency = stationary_frequencies(vector)
+            per_unit = float(frequency @ counted)
+            if per_unit <= 0:
+                return 0.0, 0.0, False
+            frequency = frequency / per_unit  # per repeat unit: pieces riding with one and waits are not units
             emitting_rate = {}
             quiet_rate = {}
             for index in range(n_states):
@@ -507,111 +944,384 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
                 for port, multiplicity in created_quiet[index].items():
                     quiet_rate[port] = quiet_rate.get(port, 0.0) + frequency[index] * multiplicity
             emitting_total = sum(emitting_rate.values())
-            frontier_growth = max(emitting_total - 1.0 - frequency[n_units:].sum(), 0.0)  # a placed unit and a wait each use up one open port
-            slope = float(frequency @ state_mass)
-            slope += sum(rate * cap_mass(port) for port, rate in quiet_rate.items() if not leaves(port))
+            frontier_growth = max(emitting_total - float(frequency.sum()), 0.0)  # every placed state and every wait uses up one open port
+            path_slope = float(frequency @ state_mass)
+            quiet_caps = sum(rate * cap_mass(port) for port, rate in quiet_rate.items() if not leaves(port))
+            path_slope += quiet_caps
+            frontier_caps = 0.0
             if emitting_total > 0:
-                slope += frontier_growth * sum(rate / emitting_total * cap_mass(port) for port, rate in emitting_rate.items() if not leaves(port))
+                frontier_caps = frontier_growth * sum(rate / emitting_total * cap_mass(port) for port, rate in emitting_rate.items() if not leaves(port))
+                path_slope += frontier_caps
+            return path_slope, quiet_caps + frontier_caps, lasts
 
         doublings = [(matrix, np.eye(n_states))]  # (matrix^(2^k), sum of the lower powers)
 
-        def skip_generations(current, visits, target_units):
+        def skip_generations(v0, current, visits, target_units):
             """Jump whole generations by doubling while the generation after the jump still ends below the target (waits make generations place few units)."""
-            while len(doublings) < 64 and (v0 @ doublings[-1][1] + v0 @ doublings[-1][0])[:n_units].sum() < target_units:
+            while len(doublings) < 64 and float((v0 @ doublings[-1][1] + v0 @ doublings[-1][0]) @ counted) < target_units:
                 power, partial = doublings[-1]
                 doublings.append((power @ power, partial + power @ partial))
             for power, partial in reversed(doublings):
                 jumped_visits = visits + current @ partial
                 jumped = current @ power
-                if (jumped_visits + jumped)[:n_units].sum() < target_units:
+                if float((jumped_visits + jumped) @ counted) < target_units:
                     current, visits = jumped, jumped_visits
             return current, visits
 
-        def expected_mass(target_units):
-            """Expected mass of an instance after placing target_units units, generation by
-            generation from the entry ports, and the open ports continuing outside the object."""
-            visits = np.zeros(n_states)
-            open_ports = dict(initial_open)
-            if n_states and target_units > 0:
-                current = v0.copy()
-                previous_emissions = dict(initial_open)
-                placed = 0.0
-                if waiting_state:
-                    current, visits = skip_generations(current, visits, target_units)
-                    if visits.any():  # a jump is followed by a full generation, so the emissions before it are never read
-                        placed, previous_emissions = visits[:n_units].sum(), {}
-                while True:
-                    generation_total = current[:n_units].sum()  # units placed: waits are not units
-                    if generation_total <= 1e-12:
-                        open_ports = previous_emissions
-                        break
-                    emissions = {}
-                    for index in np.nonzero(current)[0]:
-                        for port, multiplicity in created_emitting[index].items():
-                            emissions[port] = emissions.get(port, 0.0) + current[index] * multiplicity
-                    if placed + generation_total >= target_units:
-                        fraction = (target_units - placed) / generation_total
-                        visits += fraction * current
-                        open_ports = {port: (1.0 - fraction) * count for port, count in previous_emissions.items()}
-                        for port, count in emissions.items():
-                            open_ports[port] = open_ports.get(port, 0.0) + fraction * count
-                        break
-                    visits += current
-                    placed += generation_total
-                    previous_emissions = emissions
-                    current = current @ matrix
-                for index in np.nonzero(visits)[0]:
-                    for port, multiplicity in created_quiet[index].items():
-                        open_ports[port] = open_ports.get(port, 0.0) + visits[index] * multiplicity
-            for port, count in initial_quiet.items():
+        def close(alternative, visits, open_ports):
+            """Mass of a chain stopped with these state visits and open ports, the caps in that mass, and the ports it exposes outside the object."""
+            open_ports = dict(open_ports)
+            for index in np.nonzero(visits)[0]:
+                for port, multiplicity in created_quiet[index].items():
+                    open_ports[port] = open_ports.get(port, 0.0) + visits[index] * multiplicity
+            for port, count in alternative["quiet"].items():
                 open_ports[port] = open_ports.get(port, 0.0) + count
-            mass = initiator_mass + float(visits @ state_mass)
-            mass += sum(count * cap_mass(port) for port, count in open_ports.items() if not leaves(port))
-            exits = {port: count for port, count in open_ports.items() if count > 0 and leaves(port)}
-            return mass, exits
+            mass = alternative["mass"] + float(visits @ state_mass)
+            caps = 0.0
+            exits = {}
+            for port, count in open_ports.items():
+                if count <= 0:
+                    continue
+                port_mass, port_caps, port_exits = settle(port)
+                mass += count * port_mass
+                caps += count * port_caps
+                for exit_port, exit_count in port_exits.items():
+                    exits[exit_port] = exits.get(exit_port, 0.0) + count * exit_count
+            return mass, caps, exits
 
-        # End-group mass: the affine fit end + N * slope must reproduce the expected
-        # mass at the law's own mean count N, which for poisson depends on the end mass.
+        def grow(alternative, targets):
+            """Expected mass, the caps in it and the outside exits of a chain started at one alternative
+            after each of ``targets`` repeat units (ascending), generation by generation from the
+            ports it opens, each with whether the chain reaches that count."""
+            v0 = start_vector(alternative)
+            visits = np.zeros(n_states)
+            pending = list(targets)
+            results = []
+            if not all(math.isfinite(target) for target in pending):
+                # A law without a finite mean (a malformed one) asks for nothing that can be grown.
+                return [(*close(alternative, visits, alternative["open"]), False)] * len(pending)
+            idle = 0  # generations in a row that placed no repeat unit
+            while pending and pending[0] <= 0:
+                results.append((*close(alternative, visits, alternative["open"]), True))
+                pending.pop(0)
+            if not pending:
+                return results
+            current = v0.copy()
+            previous_emissions = dict(alternative["open"])
+            placed = 0.0
+            if waiting_state:
+                current, visits = skip_generations(v0, current, visits, pending[0])
+                if visits.any():  # a jump is followed by a full generation, so the emissions before it are never read
+                    placed, previous_emissions = float(visits @ counted), {}
+            while pending:
+                generation_total = float(current @ counted)  # repeat units placed in this generation
+                idle = 0 if generation_total > 0 else idle + 1
+                if current.sum() <= 1e-12 or idle > n_states:
+                    # The chain has died out, or only moves between pieces that are no repeat units: it never reaches the remaining targets.
+                    results.extend([(*close(alternative, visits, previous_emissions), False)] * len(pending))
+                    break
+                emissions = {}
+                for index in np.nonzero(current)[0]:
+                    for port, multiplicity in created_emitting[index].items():
+                        emissions[port] = emissions.get(port, 0.0) + current[index] * multiplicity
+                while pending and generation_total > 0 and placed + generation_total >= pending[0]:
+                    fraction = min(max((pending[0] - placed) / generation_total, 0.0), 1.0)
+                    open_ports = {port: (1.0 - fraction) * count for port, count in previous_emissions.items()}
+                    for port, count in emissions.items():
+                        open_ports[port] = open_ports.get(port, 0.0) + fraction * count
+                    results.append((*close(alternative, visits + fraction * current, open_ports), True))
+                    pending.pop(0)
+                visits += current
+                placed += generation_total
+                previous_emissions = emissions
+                current = current @ matrix
+            return results
+
+        # Slope: mass a further repeat unit adds. Each start alternative has its own long-run
+        # frequencies; chains keep to the alternative they started at, so the slopes combine with
+        # the start probabilities of the alternatives that grow.
+        slopes = [long_run_slope(start_vector(alternative)) for alternative in starts]
+        growing = [(alternative, path_slope, path_caps) for alternative, (path_slope, path_caps, _lasts) in zip(starts, slopes, strict=True) if path_slope > 0]
+        growing_share = sum(alternative["share"] for alternative, _slope, _caps in growing)
+        # A path that dies out holds no chain of the counts beyond its last unit (the sampler rejects
+        # those chains), so where other paths keep growing, a further repeat unit is one of theirs.
+        lasting = [(alternative, path_slope, path_caps) for alternative, (path_slope, path_caps, lasts) in zip(starts, slopes, strict=True) if path_slope > 0 and lasts]
+        further = lasting if lasting and len(lasting) < len(growing) else growing
+        further_share = sum(alternative["share"] for alternative, _slope, _caps in further) if further is lasting else growing_share
+        slope = sum(alternative["share"] * path_slope for alternative, path_slope, _caps in further) / further_share if further_share > 0 else 0.0
+        # The caps in the slope: the end groups a repeat unit brings along are no end groups of the chain.
+        cap_slope = sum(alternative["share"] * path_caps for alternative, _slope, path_caps in further) / further_share if further_share > 0 else 0.0
+        # Chains that cannot place a repeat unit are left out when others can: the sampler rejects them.
+        paths = (
+            [(alternative["share"] / growing_share, alternative) for alternative, _slope, _caps in growing]
+            if growing_share > 0
+            else [(alternative["share"], alternative) for alternative in starts]
+        )
+
+        def grows_in_single_file():
+            """Whether one port grows at a time at this level. The estimate places a whole generation of
+            units at once and the sampler one unit at a time: in single file the two build the same
+            chain, so the estimated mass is exact at every count and not only in its long-run slope."""
+            if waiting_state:
+                return False
+            reduced, fold = matrix, None
+            if riding.size:
+                if not placed_apart.size:
+                    return False
+                try:
+                    fold = np.linalg.solve(np.eye(riding.size) - matrix[np.ix_(riding, riding)], matrix[np.ix_(riding, placed_apart)])
+                except np.linalg.LinAlgError:
+                    return False
+                if not np.all(np.isfinite(fold)):
+                    return False
+                reduced = matrix[np.ix_(placed_apart, placed_apart)] + matrix[np.ix_(placed_apart, riding)] @ fold
+            if np.any(reduced.sum(axis=1) > 1.0 + 1e-9):
+                return False
+            for _share, alternative in paths:
+                first = start_vector(alternative)
+                first = first[placed_apart] + (first[riding] @ fold if fold is not None else 0.0)
+                if float(np.sum(first)) > 1.0 + 1e-9:
+                    return False
+            return True
+
+        uncounted = np.flatnonzero(counted == 0)
+
+        def start_mass(alternative):
+            """Mass of the chain start: the initiator (a nested one with its whole mass) and the pieces
+            placed before the first repeat unit, such as the linker after a nested initiator."""
+            mass = alternative["mass"]
+            if "state" in alternative or not uncounted.size:
+                return mass
+            entered = start_vector(alternative)[uncounted]
+            if not entered.any():
+                return mass
+            try:
+                # Visits of the states between the start and the first repeat unit.
+                visits = np.linalg.solve((np.eye(uncounted.size) - matrix[np.ix_(uncounted, uncounted)]).T, entered)
+            except np.linalg.LinAlgError:
+                return mass
+            return mass + float(visits @ state_mass[uncounted]) if np.all(np.isfinite(visits)) else mass
+
+        fixed = {}  # repeat-unit count -> (chain mass minus count times slope, the end groups in it, outside exits, whether the chain reaches the count)
+
+        def fixed_part(points):
+            """Fixed part of the chain mass (mass minus count times slope), the end groups in it (the
+            chain start and the caps beyond those a repeat unit brings along) and the outside exits,
+            averaged over (count, probability) points, and whether the chain reaches all those counts."""
+            missing = sorted({count for count, _weight in points} - fixed.keys())
+            if missing:
+                totals = [[0.0, 0.0, {}, True] for _ in missing]
+                reaching = [[0.0, 0.0, {}, 0.0] for _ in missing]  # the same sums over the paths that reach the count, and their share
+                for share, alternative in paths:
+                    start = start_mass(alternative)
+                    for total, kept, (mass, caps, exits, reached) in zip(totals, reaching, grow(alternative, missing), strict=True):
+                        total[0] += share * mass
+                        total[1] += share * (start + caps)
+                        for port, count in exits.items():
+                            total[2][port] = total[2].get(port, 0.0) + share * count
+                        total[3] = total[3] and reached
+                        if reached:
+                            kept[0] += share * mass
+                            kept[1] += share * (start + caps)
+                            for port, count in exits.items():
+                                kept[2][port] = kept[2].get(port, 0.0) + share * count
+                            kept[3] += share
+                for count, (mass, ends, exits, reached), kept in zip(missing, totals, reaching, strict=True):
+                    if not reached and kept[3] > 0:
+                        # A path that ends before this count holds no chain of it: the sampler rejects
+                        # the chain, so the chains built at this count are those of the other paths.
+                        mass, ends, exits, reached = kept[0] / kept[3], kept[1] / kept[3], {port: exposure / kept[3] for port, exposure in kept[2].items()}, True
+                    fixed[count] = (mass - count * slope, ends - count * cap_slope, exits, reached)
+            mean_fixed = 0.0
+            mean_ends = 0.0
+            mean_exits = {}
+            all_reached = True
+            for count, weight in points:
+                point_fixed, point_ends, point_exits, reached = fixed[count]
+                mean_fixed += weight * point_fixed
+                mean_ends += weight * point_ends
+                all_reached = all_reached and reached
+                for port, exposure in point_exits.items():
+                    mean_exits[port] = mean_exits.get(port, 0.0) + weight * exposure
+            return mean_fixed, mean_ends, {port: count for port, count in mean_exits.items() if count > 0}, all_reached
+
+        far_window = []  # first count of the window around the mean of the last fit pass
+
+        def drawn_counts(law):
+            """Smallest and largest repeat-unit count an instance of this object draws. A nested
+            instance draws its target above the 1 g/mol floor of the nested budget, which leaves
+            out the zero count of a law without end-group mass."""
+            first, last = law._count_support()
+            if parent_of.get(sto_id) is not None:
+                bounds = law._count_bounds(1.0, None)
+                if bounds is not None:
+                    first = bounds[0]
+            return first, last
+
+        def mean_built_count(law):
+            """Mean repeat units of the chains this object builds: the law's mean over the counts an
+            instance draws, with a zero draw built as one repeat unit."""
+            law_first = law._count_support()[0]
+            first, last = drawn_counts(law)
+            if first > last:
+                return 1.0
+            if first > law_first:
+                return law._mean_count_at_least(int(first))
+            return law.mean_count() + (float(law._distribution.pmf(0)) if first < 1 else 0.0)
+
+        def law_points(law):
+            """Repeat-unit counts an instance of this object draws from its bound count law, with
+            their probabilities. A window at the smallest counts is exact; when the mean lies beyond
+            it, a second window around the mean stands for the remaining probability (the fixed mass
+            has settled into its cycle there). A zero draw is built as one repeat unit: the sampler's
+            first unit is placed before any stop."""
+            first, last = drawn_counts(law)
+            if first > last:
+                return [(1.0, 1.0)]
+            first = int(first)
+            drawable = float(law._distribution.sf(first - 1))
+            centre = int(math.floor(law.mean_count()))
+            near_last = first + _COUNT_LAW_FIT_WINDOW - 1
+            far_first = max(centre - _COUNT_LAW_FIT_WINDOW // 2 + 1, first)
+            # A mean that moved by a few counts keeps the window it had: its masses are already grown.
+            if far_window and abs(far_first - far_window[0]) <= _COUNT_LAW_FIT_WINDOW // 8:
+                far_first = far_window[0]
+            far_window[:] = [far_first]
+            far_last = far_first + _COUNT_LAW_FIT_WINDOW - 1
+            if math.isfinite(last):
+                near_last, far_last = min(near_last, int(last)), min(far_last, int(last))
+            if far_first <= near_last + 1:
+                counts = np.arange(first, max(near_last, far_last) + 1)
+                weights = np.asarray(law._distribution.pmf(counts), dtype=float)
+            else:
+                near = np.arange(first, near_last + 1)
+                far = np.arange(far_first, far_last + 1)
+                near_weights = np.asarray(law._distribution.pmf(near), dtype=float)
+                far_weights = np.asarray(law._distribution.pmf(far), dtype=float)
+                far_weights = far_weights / far_weights.sum() if far_weights.sum() > 0 else np.full(far.size, 1.0 / far.size)
+                counts = np.concatenate([near, far])
+                weights = np.concatenate([near_weights, far_weights * max(drawable - near_weights.sum(), 0.0)])
+            if not weights.sum() > 0:
+                counts, weights = np.asarray([max(centre, first)]), np.asarray([1.0])
+            weights = weights / weights.sum()
+            points = {}
+            for count, weight in zip(counts, weights, strict=True):
+                if weight > 0:
+                    built = max(float(count), 1.0)
+                    points[built] = points.get(built, 0.0) + float(weight)
+            return sorted(points.items())
+
+        # Fixed mass: the chain mass minus count times slope, averaged over the counts the law
+        # itself draws (for poisson they depend on the fixed mass, so the two are iterated). A mass
+        # law stops at its mean mass, read as a count; like every chain it holds at least the one
+        # repeat unit the sampler places before it can stop.
         distribution = distributions[sto_id] if sto_id < len(distributions) else None
         count_law = isinstance(distribution, CountLaw) and slope > 0
         mass_law = distribution is not None and not isinstance(distribution, CountLaw)
-        end = 0.0
-        exits = {}
-        for _ in range(5):
-            if count_law:
-                distribution.bind_repeat_unit_mass(slope, end)
-                count = distribution.mean_count()
-            elif mass_law and slope > 0:
-                count = max((distribution.mean_mw() - end) / slope, 0.0)
-            else:
-                count = 0.0
-            mass, exits = expected_mass(count)
-            new_end = max(mass - count * slope, 0.0)
-            converged = abs(new_end - end) < 1e-9
-            end = new_end
-            if converged:
-                break
+        # A nested instance draws its target above the 1 g/mol floor of the nested budget.
+        law_mean = (distribution.mean_mw_above(1.0) if parent_of.get(sto_id) is not None else distribution.mean_mw()) if mass_law else None
+
+        def fit(floor):
+            """Fixed mass over the counts the law draws, iterated with the law it binds. With ``floor``
+            a fixed mass below zero is read as zero. Returns the fixed mass, the end groups in it,
+            the outside exits, whether the fit settled, whether the chain reaches every count used,
+            and the estimate of the pass after the last one."""
+            far_window.clear()
+            # Start from the fixed mass of the shortest chains: it is cheap to grow and close to the
+            # answer, so the costly growth up to the law's mean count is done once.
+            fixed_mass, end_groups, exits, reached = fixed_part([(float(count), 1.0 / _COUNT_LAW_FIT_WINDOW) for count in range(1, _COUNT_LAW_FIT_WINDOW + 1)])
+            if floor:
+                fixed_mass = max(fixed_mass, 0.0)
+            settled = False
+            new_fixed = 0.0
+            for attempt in range(_COUNT_LAW_FIT_PASSES):
+                if count_law:
+                    # The nested floor acts on reported masses during fitting just as it does when sampling.
+                    groups, offset = (fixed_mass, 0.0) if floor else split(fixed_mass, end_groups)
+                    distribution.bind_repeat_unit_mass(slope, groups, offset)
+                    points = law_points(distribution)
+                else:
+                    count = (law_mean - fixed_mass) / slope
+                    points = [(max(count, 1.0) if math.isfinite(count) else 1.0, 1.0)]
+                new_fixed, new_groups, exits, reached = fixed_part(points)
+                if floor:
+                    new_fixed = max(new_fixed, 0.0)
+                if abs(new_fixed - fixed_mass) < 1e-9 * max(1.0, abs(new_fixed)):
+                    fixed_mass, end_groups, settled = new_fixed, new_groups, True
+                    break
+                # A fit that keeps moving is damped: plain iteration can cycle between two estimates.
+                fixed_mass = new_fixed if attempt < 4 else 0.5 * (fixed_mass + new_fixed)
+                end_groups = new_groups
+            return fixed_mass, end_groups, exits, settled, reached, new_fixed
+
+        def split(fixed_mass, end_groups):
+            """End-group mass and sequence offset of a fixed mass. The end groups are a mass and never
+            negative; a difference within roundoff is no offset (every repeat unit is drawn alike)."""
+            end_groups = max(end_groups, 0.0)
+            offset = fixed_mass - end_groups
+            if abs(offset) <= 1e-9 * max(1.0, abs(fixed_mass), slope):
+                return max(fixed_mass, 0.0), 0.0
+            for _ in range(4):  # keep the sum the fixed mass itself where two floats allow it
+                total = end_groups + offset
+                if total == fixed_mass:
+                    break
+                offset = float(np.nextafter(offset, math.inf if total < fixed_mass else -math.inf))
+            return end_groups, offset
+
+        end = 0.0  # the fixed mass
+        end_groups = 0.0
+        sequence_split = False
+        if slope > 0 and (count_law or mass_law):
+            result = None
+            if count_law and grows_in_single_file():
+                # In single file the fixed mass is exact at every count, so it can be told apart into
+                # the end groups and a sequence offset: what the repeat units of a chain weigh beyond
+                # count times slope, because units alternate or the first one is drawn differently.
+                # The offset has either sign and may take the fixed mass below zero. A fit that does
+                # not settle, or a chain that dies out before its counts, has no such reading.
+                result = fit(False)
+                sequence_split = result[3] and result[4] and split(result[0], result[1])[1] != 0.0
+            if not sequence_split:
+                # Without an offset, and wherever the mass at a count is that of whole generations
+                # (several growing ports do not place them in step), the fixed mass is kept as one
+                # number, floored at zero.
+                result = fit(True)
+            end, end_groups, exits, settled, _reached, new_end = result
+            if not settled:
+                warnings.warn(CountLawFitNotConverged(end, new_end, str(distribution)), stacklevel=3)
+        else:
+            end, end_groups, exits, _reached = fixed_part([(0.0, 1.0)])
+            end = max(end, 0.0)
         if count_law:
-            distribution.bind_repeat_unit_mass(slope, end)
-            if distribution.mean_count() == 0.0:
-                warnings.warn(CountLawBelowEndGroups(end, str(distribution)), stacklevel=3)
-            bindings[sto_id] = (slope, end)
-            mean_mass[sto_id] = distribution.mean_mw()
+            end_group_mass, offset = split(end, end_groups) if sequence_split else (end, 0.0)
+            distribution.bind_repeat_unit_mass(slope, end_group_mass, offset)
+            # The law asks for no more than its end groups: no repeat unit on average, or a mean below them.
+            if distribution.mean_count() == 0.0 or offset + distribution.mean_count() * slope < 0:
+                warnings.warn(CountLawBelowEndGroups(end_group_mass, str(distribution)), stacklevel=3)
+            bindings[sto_id] = (slope, end_group_mass)
+            offsets[sto_id] = offset
+            count_stopped.add(sto_id)
+            # What a parent sees is the mass of the chains built, not the law's mean: they differ at small counts.
+            mean_mass[sto_id] = distribution.mw_of_count(mean_built_count(distribution))
         elif isinstance(distribution, CountLaw):
             # No repeat unit can be placed: keep the counts in g/mol so the sampler reports the dead string itself.
             warnings.warn(CountLawUnresolved(str(distribution)), stacklevel=3)
             distribution.bind_repeat_unit_mass(1.0, 0.0)
             bindings[sto_id] = (1.0, 0.0)
+            offsets[sto_id] = 0.0
             mean_mass[sto_id] = distribution.mean_mw()
         elif mass_law:
-            mean_mass[sto_id] = distribution.mean_mw()
+            # Below one repeat unit the built chain is the shortest one, heavier than the law's mean.
+            mean_mass[sto_id] = max(law_mean, end + slope) if slope > 0 else law_mean
         else:
             mean_mass[sto_id] = end
         exposed[sto_id] = exits
 
     for sto_id in sorted(parent_of, key=depth, reverse=True):
         bind_object(sto_id)
-    return bindings
+    trees = {node: tuple(int(level) for level in level_tree(node) if level >= 0) for node in generative_graph}
+    repeat_unit_nodes = frozenset(node for node in generative_graph if float(nodes[node]["init_weight"]) <= 0)
+    return bindings, offsets, _CountedUnits(trees, carried, frozenset(uncounted_nodes), frozenset(count_stopped), repeat_unit_nodes)
 
 
 class _HalfAtomBond:
@@ -713,10 +1423,19 @@ class _StochasticObjectTracker:
         path_is_conditional=False,
         zero_support_is_unavoidable=False,
         count_law_bindings=None,
+        counted_units=None,
+        count_law_offsets=None,
     ):
         self._rng = rng
-        # Per stochastic object: (repeat-unit mass, end-group mass) that turn a count law's draws into masses.
+        # Per stochastic object: (repeat-unit mass, end-group mass) and the sequence offset that turn a count law's draws into masses.
         self._count_law_bindings = {} if count_law_bindings is None else dict(count_law_bindings)
+        self._count_law_offsets = {} if count_law_offsets is None else dict(count_law_offsets)
+        # The rule that says which placed units are repeat units of which object (None without a count law).
+        # An instance of a count-stopped object stops on its drawn count, not on the mass that count stands for.
+        self._counted_units = counted_units
+        self._sto_atom_id_target_units = {}
+        self._sto_atom_id_placed_units = {}
+        self._fresh_instances = []  # instances registered since the last placed unit was counted
         self._path_is_conditional = bool(path_is_conditional)
         # Immutable per attempt.  A conservative template analysis sets this
         # only when every allowed source is proven to reach zero support.  It
@@ -744,7 +1463,7 @@ class _StochasticObjectTracker:
                 stochastic_vector = _stochastic_vector.copy()
                 distribution = StochasticDistribution.from_serial_vector(stochastic_vector)
                 if isinstance(distribution, CountLaw) and index in self._count_law_bindings:
-                    distribution.bind_repeat_unit_mass(*self._count_law_bindings[index])
+                    distribution.bind_repeat_unit_mass(*self._count_law_bindings[index], self._count_law_offsets.get(index, 0.0))
                 self._register_sto_gen_id(index, distribution)
             break
 
@@ -755,6 +1474,10 @@ class _StochasticObjectTracker:
     @property
     def count_law_bindings(self):
         return self._count_law_bindings
+
+    @property
+    def count_law_offsets(self):
+        return self._count_law_offsets
 
     @property
     def sto_atom_id_actual_molw(self):
@@ -827,11 +1550,16 @@ class _StochasticObjectTracker:
             self._stochastic_gen_id_to_atom_id[sto_gen_id].add(new_sto_atom_id)
         except KeyError:
             self._stochastic_gen_id_to_atom_id[sto_gen_id] = {new_sto_atom_id}
+        if self._counted_units is not None:
+            self._fresh_instances.append(new_sto_atom_id)
 
         if sto_gen_id >= 0:
             if parent_expected_molw is not None:
                 try:
-                    new_molw = self._sto_gen_id_distribution[sto_gen_id].draw_mw(self._rng, lower=1.0, upper=parent_expected_molw)
+                    if self._stops_on_count(sto_gen_id):
+                        new_molw = self._draw_count_target(new_sto_atom_id, sto_gen_id, lower=1.0, upper=parent_expected_molw)
+                    else:
+                        new_molw = self._sto_gen_id_distribution[sto_gen_id].draw_mw(self._rng, lower=1.0, upper=parent_expected_molw)
                 except EmptyTruncatedDistributionSupport as error:
                     if self._zero_support_is_unavoidable:
                         # Mirror normalized_probabilities: on a provably
@@ -839,6 +1567,8 @@ class _StochasticObjectTracker:
                         # error, not per-chain budget luck.
                         raise AllZeroSamplingWeights("nested molecular-weight draw (empty truncated support)") from error
                     raise
+            elif self._stops_on_count(sto_gen_id):
+                new_molw = self._draw_count_target(new_sto_atom_id, sto_gen_id)
             else:
                 new_molw = self._sto_gen_id_distribution[sto_gen_id].draw_mw(self._rng)
                 if new_molw < 0:
@@ -879,7 +1609,7 @@ class _StochasticObjectTracker:
                             break
                 if parent_atom_id is None:
                     if len(parent_list) > 0:
-                        parent_expected_molw = self._sto_atom_id_expected_molw.get(parent_list[len(parent_list) - 1])
+                        parent_expected_molw = self._nested_budget(parent_list[len(parent_list) - 1])
                         parent_atom_id = self.register_new_atom_instance(parent_sto_id, old_atom_id, parent_expected_molw, False)
                     else:
                         parent_atom_id = self.register_new_atom_instance(parent_sto_id, old_atom_id, None, False)
@@ -894,7 +1624,7 @@ class _StochasticObjectTracker:
                     break
         if new_sto_atom_id is None:
             if len(parent_list) > 0:
-                parent_expected_molw = self._sto_atom_id_expected_molw.get(parent_list[len(parent_list) - 1])
+                parent_expected_molw = self._nested_budget(parent_list[len(parent_list) - 1])
                 new_sto_atom_id = self.register_new_atom_instance(sto_gen_id, old_atom_id, parent_expected_molw, False)
             else:
                 new_sto_atom_id = self.register_new_atom_instance(sto_gen_id, old_atom_id, None, False)
@@ -939,6 +1669,81 @@ class _StochasticObjectTracker:
         self._sto_atom_id_actual_molw[sto_atom_id] += mass
         for parent_sto_atom_id in self.parent_map.get(sto_atom_id, []):
             self._sto_atom_id_actual_molw[parent_sto_atom_id] += mass
+
+    def _stops_on_count(self, sto_gen_id):
+        return self._counted_units is not None and sto_gen_id in self._counted_units.count_stopped
+
+    def _draw_count_target(self, sto_atom_id, sto_gen_id, lower=None, upper=None):
+        """Draw the repeat-unit count of a new instance of a count law, keep it as the stop
+        target, and return the molecular weight it stands for (the budget of nested objects)."""
+        distribution = self._sto_gen_id_distribution[sto_gen_id]
+        count = distribution.draw_count(self._rng, lower=lower, upper=upper)
+        self._sto_atom_id_target_units[sto_atom_id] = count
+        self._sto_atom_id_placed_units.setdefault(sto_atom_id, 0)
+        # A zero draw is built as one repeat unit (the first unit is placed before any stop),
+        # so that unit's nested objects need the budget of one unit, not of none.
+        return distribution.mw_of_count(max(count, 1.0))
+
+    def target_units(self, sto_atom_id):
+        """Repeat units the instance was drawn to hold, or None if it stops on its mass."""
+        return self._sto_atom_id_target_units.get(sto_atom_id)
+
+    def placed_units(self, sto_atom_id):
+        return self._sto_atom_id_placed_units.get(sto_atom_id, 0)
+
+    def _nested_budget(self, parent_sto_atom_id):
+        """Upper end of the target a nested instance may draw. Under a parent that stops on its
+        mass it is that mass target. A parent that stops on a repeat-unit count sets no limit:
+        its size is the count, and the mass the count stands for is a mean over chains, so
+        cutting each nested draw at it would shorten the nested objects of short parents."""
+        if parent_sto_atom_id in self._sto_atom_id_target_units:
+            return math.inf
+        return self._sto_atom_id_expected_molw.get(parent_sto_atom_id)
+
+    def count_placed_unit(self, target_node, owner_sto_atom_id, starts_chain=False):
+        """Credit the unit just placed (entered at ``target_node``, owned by ``owner_sto_atom_id``)
+        to the instances it is one repeat unit of. It is a unit of its owner unless it is a piece
+        that rides with one. A nested object is one repeat unit of its parent when the placement
+        created its instance: growth that reaches a live instance again (a second arm) adds to
+        that instance and is no further unit of the parent. The unit a chain starts at counts only
+        when it is a repeat unit; the objects around a nested initiator are not credited."""
+        counted = self._counted_units
+        if counted is None:
+            return
+        fresh, self._fresh_instances = set(self._fresh_instances), []
+        tree = counted.trees[target_node]
+        if not tree:
+            return
+        if starts_chain:
+            if target_node in counted.repeat_unit_nodes and target_node not in counted.uncounted_nodes:
+                self._sto_atom_id_placed_units[owner_sto_atom_id] = self._sto_atom_id_placed_units.get(owner_sto_atom_id, 0) + 1
+            return
+        instance_of = {self._stochastic_atom_id_to_gen_id[instance]: instance for instance in (*self.parent_map.get(owner_sto_atom_id, []), owner_sto_atom_id)}
+        for position, sto_id in enumerate(tree):
+            instance = instance_of.get(sto_id)
+            if instance is None:
+                continue
+            if position == 0:
+                is_unit = target_node not in counted.uncounted_nodes
+            else:
+                child = tree[position - 1]
+                is_unit = instance_of.get(child) in fresh and child not in counted.carried.get(sto_id, ())
+            if is_unit:
+                self._sto_atom_id_placed_units[instance] = self._sto_atom_id_placed_units.get(instance, 0) + 1
+
+    def reached_count(self, sto_atom_id):
+        """Whether an instance that stops on a repeat-unit count holds that many units (None if it stops on its mass)."""
+        target_units = self._sto_atom_id_target_units.get(sto_atom_id)
+        if target_units is None:
+            return None
+        return self._sto_atom_id_placed_units.get(sto_atom_id, 0) >= target_units
+
+    def below_target(self, sto_atom_id):
+        """Whether the instance stopped short of what was drawn for it: of its count for a count law, else of its mass."""
+        reached = self.reached_count(sto_atom_id)
+        if reached is not None:
+            return not reached
+        return self._sto_atom_id_actual_molw[sto_atom_id] < self._sto_atom_id_expected_molw[sto_atom_id]
 
     def should_terminate(self, sto_atom_id, avg_termination_weight=0.0):
         condition = self._sto_atom_id_actual_molw[sto_atom_id] >= self._sto_atom_id_expected_molw[sto_atom_id] - avg_termination_weight
@@ -1591,6 +2396,7 @@ class _PartialAtomGraph:
                 path_is_conditional=self.stochastic_tracker.path_is_conditional,
                 zero_support_is_unavoidable=(self.stochastic_tracker.zero_support_is_unavoidable),
                 count_law_bindings=self.stochastic_tracker.count_law_bindings,
+                count_law_offsets=self.stochastic_tracker.count_law_offsets,
             )
             source_sto_gen_id = self.generative_graph.nodes[source]["stochastic_id_tree"][0]
             term_sto_atom_id = stochastic_object_tracker.register_new_atom_instance(source_sto_gen_id, self.generative_graph.nodes[source]["stochastic_id_tree"][1], None, False)
@@ -1876,6 +2682,19 @@ class _PartialAtomGraph:
                 self.add_unit_to_sequence(last_unit)
                 bucket.remove(half_bond)
 
+    def continuation_rides_with_unit(self, sto_atom_id, sto_gen_id):
+        """Whether a finished nested instance continues, at the level ``sto_gen_id``, only into atoms
+        that ride with the repeat unit carrying it (the rest of that declared unit), never into a
+        further repeat unit."""
+        counted_units = self.stochastic_tracker._counted_units
+        if counted_units is None:
+            return False
+        targets = []
+        for half_bond in self._open_half_bond_map.get(sto_atom_id, []):
+            target_attr, target_idx, _molar_amounts = half_bond.get_mode_bonds(_TRANSITION_NAME)
+            targets += [target for attr, target in zip(target_attr, target_idx, strict=True) if attr.get(_EDGE_STOCHASTIC_ID_NAME) == sto_gen_id and attr[_TRANSITION_NAME] > 0]
+        return bool(targets) and all(target in counted_units.uncounted_nodes for target in targets)
+
     def trigger_global_transitions(self, rng):
         """Fire ONE transition edge with stochastic_id == -1 after all SO instances are terminated.
 
@@ -1952,6 +2771,7 @@ class _PartialAtomGraph:
         other_half_bond_atom_idx = other_graph.pop_target_open_half_bond(new_sto_atom_id, selected_target_idx)
         pre_merge_watermark = self._atom_id
         self.merge(other_graph, half_bond.atom_idx, other_half_bond_atom_idx, selected_attr)
+        self.stochastic_tracker.count_placed_unit(selected_target_idx, new_sto_atom_id)
         last_unit = self.add_new_unit_and_bond(pre_merge_watermark)
         self.add_unit_to_sequence(last_unit)
         self.nested_transition(new_sto_atom_id, rng)
@@ -2117,6 +2937,7 @@ class _PartialAtomGraph:
         other_target_idx = other_graph.pop_target_open_half_bond(new_sto_atom_id, selected_target_idx)
         pre_merge_watermark = self._atom_id
         self.merge(other_graph, transition_bond.atom_idx, other_target_idx, selected_attr)
+        self.stochastic_tracker.count_placed_unit(selected_target_idx, new_sto_atom_id)
         last_unit = self.add_new_unit_and_bond(pre_merge_watermark)
         self.add_unit_to_sequence(last_unit)
         self.nested_transition(new_sto_atom_id, rng)
@@ -2188,6 +3009,7 @@ class _PartialAtomGraph:
         other_half_bond_atom_idx = other_graph.pop_target_open_half_bond(new_sto_atom_id, selected_target_idx)
         pre_merge_watermark = self._atom_id
         self.merge(other_graph, stochastic_bond.atom_idx, other_half_bond_atom_idx, selected_attr)
+        self.stochastic_tracker.count_placed_unit(selected_target_idx, new_sto_atom_id)
         last_unit = self.add_new_unit_and_bond(pre_merge_watermark)
         self.add_unit_to_sequence(last_unit)
         self.nested_transition(new_sto_atom_id, rng)
@@ -2240,6 +3062,7 @@ class _PartialAtomGraph:
 
             pre_merge_watermark = self._atom_id
             self.merge(other_graph, nested_transition_bond.atom_idx, other_half_bond_atom_idx, selected_attr)
+            self.stochastic_tracker.count_placed_unit(selected_target_idx, new_sto_atom_id)
             last_unit = self.add_new_unit_and_bond(pre_merge_watermark)
             self.add_unit_to_sequence(last_unit)
             self.nested_transition(new_sto_atom_id, rng)
@@ -2373,13 +3196,16 @@ class EnsembleCreator:
         self._node_to_static_component = {node: component_id for component_id, component in enumerate(static_components) for node in component}
         self._starting_node_idx, self._starting_node_weight = self._create_init_weights(self.generative_graph)
 
+        self._repeat_unit_starting_node_idx, self._repeat_unit_starting_node_weight = self._create_repeat_units_as_source(self.generative_graph)
+
         self._distributions = self._load_distributions()
-        self._count_law_bindings = _bind_count_laws(
+        self._count_law_bindings, self._count_law_offsets, self._counted_units = _bind_count_laws(
             self._generative_graph,
             self._distributions,
             static_components,
             self._node_to_static_component,
             dict(zip(self._starting_node_idx, self._starting_node_weight, strict=True)),
+            dict(zip(self._repeat_unit_starting_node_idx, self._repeat_unit_starting_node_weight, strict=True)),
         )
         self._statically_empty_nested_mw_sto_gen_ids = self._find_statically_empty_nested_mw_sto_gen_ids()
         if self._static_proof_supported:
@@ -2393,8 +3219,6 @@ class EnsembleCreator:
             self._provably_immediate_zero_components = frozenset()
             self._provably_zero_termination_states = frozenset()
         self._source_provably_dead_cache = {}
-
-        self._repeat_unit_starting_node_idx, self._repeat_unit_starting_node_weight = self._create_repeat_units_as_source(self.generative_graph)
 
         # A sticky branch flag is insufficient on its own: several positive
         # sources (or repeat-unit choices) may all converge on the same dead
@@ -2431,20 +3255,35 @@ class EnsembleCreator:
 
         A nested instance draws its target MW truncated to [1, parent budget],
         and the parent budget never exceeds the parent distribution's support
-        upper bound.  When the child support starts strictly above that static
-        ceiling, every instantiation raises EmptyTruncatedDistributionSupport
-        regardless of the drawn parent target.  Anything ambiguous (unknown
-        bounds, infinite parent support, malformed trees) stays out of the
-        set, keeping the failure chain-local.
+        upper bound for a mass-stopped parent. A count-law child entirely below
+        the floor, or a child whose first eligible mass lies above the parent's
+        ceiling (for a count law: no count the bounded draw can take under that
+        ceiling), has no possible target, and so has a mass-law child entirely
+        below the floor in a string with a count law. The caller checks whether
+        a chain must enter that child. In a string without any count law a
+        child below the floor is not in the set: such a string fails as it
+        always did, chain by chain.
         """
+        # A string without a count law keeps the errors it had before the floor was read here.
+        has_count_law = self._counted_units is not None
         bounds = {}
+        first_nested_mass = {}
         for sto_gen_id, distribution in enumerate(self._distributions):
             if distribution is None:
                 continue
             try:
-                bounds[sto_gen_id] = distribution.support_mw()
+                lower, upper = distribution.support_mw()
+                if not lower <= upper:  # Includes undefined (NaN) limits.
+                    continue
+                bounds[sto_gen_id] = (lower, upper)
+                # The lightest target a nested draw can take: a count law only offers the masses
+                # of whole repeat-unit counts, so its first mass above the 1 g/mol floor of the
+                # nested budget can lie well above its support's lower end.
+                first_nested_mass[sto_gen_id] = distribution.first_mw_at_or_above(1.0) if has_count_law else max(lower, 1.0)
             except (NotImplementedError, RuntimeError, TypeError, ValueError, OverflowError):
+                bounds.pop(sto_gen_id, None)
                 continue
+        count_stopped = self._counted_units.count_stopped if self._counted_units is not None else frozenset()
 
         parent_ids = {}
         for _node, data in self._generative_graph.nodes(data=True):
@@ -2470,9 +3309,24 @@ class EnsembleCreator:
             parent_bounds = bounds.get(parent)
             if child_bounds is None or parent_bounds is None:
                 continue
-            child_lower = max(child_bounds[0], 1.0)
-            parent_upper = parent_bounds[1]
-            if np.isfinite(child_lower) and np.isfinite(parent_upper) and child_lower > parent_upper:
+            child_lower = first_nested_mass[child]
+            # A parent that stops on a repeat-unit count sets no budget for its nested objects.
+            parent_upper = np.inf if parent in count_stopped else parent_bounds[1]
+            # Positive infinity means a law has no draw at or above the nested floor,
+            # even if the parent gives it an unlimited budget.
+            below_floor = has_count_law and child_lower == math.inf
+            above_budget = False
+            if np.isfinite(child_lower) and np.isfinite(parent_upper):
+                child_law = self._distributions[child]
+                if isinstance(child_law, CountLaw):
+                    # The counts the bounded draw itself can take under the largest budget. It reads a
+                    # lattice mass within floating-point roundoff as that mass, so a comparison of the
+                    # two floats would call a budget impossible that some chains meet.
+                    counts = child_law._count_bounds(1.0, parent_upper)
+                    above_budget = counts is None or counts[0] > counts[1]
+                else:
+                    above_budget = child_lower > parent_upper
+            if below_floor or above_budget:
                 empty_ids.add(child)
 
         return frozenset(empty_ids)
@@ -2649,15 +3503,32 @@ class EnsembleCreator:
 
         return frozenset(zero_states)
 
-    def _attached_target_is_provably_dead(self, target):
-        """Known zero-support failure after attaching ``target``, or None."""
+    def _attached_target_is_provably_dead(self, target, source=None):
+        """Known zero-support failure after attaching ``target``, or None.
+
+        With ``source`` given, the attachment is the first growth from that
+        node: every stochastic object of the target that does not hold the
+        source is instantiated by it, and an object whose nested target draw
+        is empty on every chain makes the attachment fail before any
+        construction.
+        """
         try:
             component_id = self._node_to_static_component[target]
-            sto_gen_id = self._generative_graph.nodes[target]["stochastic_id_tree"][0]
+            target_tree = self._generative_graph.nodes[target]["stochastic_id_tree"]
+            sto_gen_id = target_tree[0]
         except (KeyError, IndexError, TypeError):
             return None
         if not isinstance(sto_gen_id, (int, np.integer)) or sto_gen_id < 0:
             return None
+        statically_empty = getattr(self, "_statically_empty_nested_mw_sto_gen_ids", frozenset())
+        # Only for a string with a count law: without one, generation and its errors stay as they were.
+        if source is not None and statically_empty and getattr(self, "_counted_units", None) is not None:
+            try:
+                source_tree = set(self._generative_graph.nodes[source]["stochastic_id_tree"])
+            except (KeyError, TypeError):
+                return None
+            if any(level in statically_empty for level in target_tree if level not in source_tree):
+                return True
         return (component_id, target) in self._provably_dead_construction_states or (
             component_id,
             target,
@@ -2845,7 +3716,7 @@ class EnsembleCreator:
                     continue
                 if target_sto_gen_id == sto_gen_id and (source_expansion_is_dead or source_termination_is_dead):
                     continue
-                target_is_dead = self._attached_target_is_provably_dead(target)
+                target_is_dead = self._attached_target_is_provably_dead(target, source=node)
                 if target_is_dead is None:
                     return False
                 if not target_is_dead:
@@ -3093,6 +3964,8 @@ class EnsembleCreator:
             path_is_conditional=source_is_conditional,
             zero_support_is_unavoidable=zero_support_is_unavoidable,
             count_law_bindings=self._count_law_bindings,
+            counted_units=self._counted_units,
+            count_law_offsets=self._count_law_offsets,
         )
 
         source_stochastic_id_tree = generative_graph.nodes[source]["stochastic_id_tree"]
@@ -3101,6 +3974,8 @@ class EnsembleCreator:
         sto_atom_id, _parent_list = stochastic_object_tracker.register_parent_atom_instances(source_sto_gen_id, source_stochastic_id_tree[1], source_parents_sto_gen_id)
 
         partial_atom_graph = _PartialAtomGraph(generative_graph, self._static_graph, source, stochastic_object_tracker, sto_atom_id, rng, collect_info=molecule_info)
+        # A chain that starts at a repeat unit holds that unit already.
+        stochastic_object_tracker.count_placed_unit(source, sto_atom_id, starts_chain=True)
         del stochastic_object_tracker
 
         if molecule_info:
@@ -3336,6 +4211,15 @@ class EnsembleCreator:
                     nearest_live_ancestor = ancestor
                     break
             if nearest_live_ancestor is not None and nearest_live_ancestor in pending_termination:
+                ancestor_gen_id = tracker._stochastic_atom_id_to_gen_id[nearest_live_ancestor]
+                if tracker.reached_count(nearest_live_ancestor) and partial_atom_graph.continuation_rides_with_unit(sto_atom_id, ancestor_gen_id):
+                    # The repeat unit that carries this nested object was placed before its level
+                    # reached its count: the atoms that follow the nested object belong to that
+                    # unit, so they are placed instead of being replaced by an end group.
+                    _new_sto_atom_id, placed = partial_atom_graph.transition_graph(sto_atom_id, ancestor_gen_id, rng)
+                    if placed:
+                        _commit_mutation()
+                        return None
                 partial_atom_graph.cap_junction_bonds(sto_atom_id, nearest_live_ancestor, rng)
                 return None
             if nearest_live_ancestor is None:
@@ -3436,7 +4320,7 @@ class EnsembleCreator:
                 if (
                     not partial_atom_graph.stochastic_tracker.parent_map.get(active_sto_atom_id)
                     and partial_atom_graph.stochastic_tracker._sto_atom_id_expected_molw[active_sto_atom_id] > 0
-                    and partial_atom_graph.stochastic_tracker._sto_atom_id_actual_molw[active_sto_atom_id] < partial_atom_graph.stochastic_tracker._sto_atom_id_expected_molw[active_sto_atom_id]
+                    and partial_atom_graph.stochastic_tracker.below_target(active_sto_atom_id)
                 ):
                     warnings.warn(PossibleNonRepresentativePolymerChain(), stacklevel=1)
                 if _DECISION_TRACE is not None:
@@ -3503,8 +4387,13 @@ class EnsembleCreator:
                 expected_i = tracker._sto_atom_id_expected_molw[sto_atom_id]
                 if expected_i < 0:
                     continue
+                # A count law stops on the repeat units it drew, whatever those units weigh: the mass
+                # the count stands for is only the budget of its nested objects.
+                reached_count = tracker.reached_count(sto_atom_id)
+                if reached_count is False:
+                    continue
                 cached_margin = avg_termination_cache.get(sto_atom_id)
-                if sto_atom_id != active_sto_atom_id and cached_margin is not None and proj_now[sto_atom_id] + cached_margin < expected_i:
+                if reached_count is None and sto_atom_id != active_sto_atom_id and cached_margin is not None and proj_now[sto_atom_id] + cached_margin < expected_i:
                     continue
                 current_deferred_junction = None
                 if deferred_continuation is not None and deferred_continuation[1] == sto_atom_id:
@@ -3521,7 +4410,7 @@ class EnsembleCreator:
                 )
                 own_termination_cache[sto_atom_id] = own_termination_weight
                 avg_termination_cache[sto_atom_id] = avg_termination_weight
-                if proj_now[sto_atom_id] + avg_termination_weight >= expected_i:
+                if reached_count or proj_now[sto_atom_id] + avg_termination_weight >= expected_i:
                     crossing_sto_atom_id = sto_atom_id
                     crossing_projected = proj_now[sto_atom_id] + avg_termination_weight
                     break
@@ -3561,7 +4450,8 @@ class EnsembleCreator:
                             + under_caps_molw
                         )
                         snapshot_valid = projected_under < expected_molw
-                if termination_flag == 0:
+                if termination_flag == 0 or tracker.reached_count(crossing_sto_atom_id):
+                    # A reached count is exact: there is no boundary to round to.
                     adopt_overshoot = True
                 elif not snapshot_valid:
                     owner_epoch = owner_epochs.get(crossing_sto_atom_id, 0)
@@ -3640,11 +4530,20 @@ class EnsembleCreator:
                     # The undershoot timeline ends immediately before the
                     # ancestor continuation.  Parking redirects that exact
                     # junction to the ancestor's end group.
-                    partial_atom_graph.cap_junction_bonds(
-                        adopted_deferred_junction[0],
-                        crossing_sto_atom_id,
-                        rng,
-                    )
+                    junction_owner = adopted_deferred_junction[0]
+                    parked_tracker = partial_atom_graph.stochastic_tracker
+                    parked_gen_id = parked_tracker._stochastic_atom_id_to_gen_id[crossing_sto_atom_id]
+                    placed = False
+                    if parked_tracker.reached_count(crossing_sto_atom_id) and partial_atom_graph.continuation_rides_with_unit(junction_owner, parked_gen_id):
+                        # The level reached its count with the unit that carries this nested object:
+                        # the atoms that follow the nested object belong to that unit and are placed.
+                        _new_sto_atom_id, placed = partial_atom_graph.transition_graph(junction_owner, parked_gen_id, rng)
+                    if not placed:
+                        partial_atom_graph.cap_junction_bonds(
+                            junction_owner,
+                            crossing_sto_atom_id,
+                            rng,
+                        )
                     _commit_mutation()
 
             else:
@@ -3660,6 +4559,7 @@ class EnsembleCreator:
                     need_snapshot = (
                         termination_flag != 0
                         and expected_i >= 0
+                        and tracker.target_units(continuation_level) is None
                         and (
                             observed_gain is None
                             or lookahead_gain <= 0.0
@@ -3705,10 +4605,14 @@ class EnsembleCreator:
                         observed_gain or 0.0,
                         gain_floor.get(active_sto_atom_id, 0.0),
                     )
-                    need_snapshot = expected_i >= 0 and (
-                        observed_gain is None
-                        or lookahead_gain <= 0.0
-                        or proj_now[active_sto_atom_id] + _LOOKAHEAD_MARGIN * lookahead_gain >= expected_i - avg_termination_cache.get(active_sto_atom_id, 0.0)
+                    need_snapshot = (
+                        expected_i >= 0
+                        and tracker.target_units(active_sto_atom_id) is None
+                        and (
+                            observed_gain is None
+                            or lookahead_gain <= 0.0
+                            or proj_now[active_sto_atom_id] + _LOOKAHEAD_MARGIN * lookahead_gain >= expected_i - avg_termination_cache.get(active_sto_atom_id, 0.0)
+                        )
                     )
                 if need_snapshot:
                     checkpoints[active_sto_atom_id] = _capture_checkpoint(active_sto_atom_id)
@@ -3736,11 +4640,8 @@ class EnsembleCreator:
                     else:
                         # TODO: raise an error if this goes for too long in create_ensemble (indication of ill-defined string)
                         expected_mol_weights = partial_atom_graph.stochastic_tracker.sto_atom_id_expected_molw
-                        actual_mol_weights = partial_atom_graph.stochastic_tracker.sto_atom_id_actual_molw
                         highest_order_sto_id = max(expected_mol_weights, key=expected_mol_weights.get)
-                        highest_expected_mol_weight = expected_mol_weights[highest_order_sto_id]
-                        highest_actual_mol_weight = actual_mol_weights[highest_order_sto_id]
-                        if highest_actual_mol_weight < highest_expected_mol_weight:
+                        if partial_atom_graph.stochastic_tracker.below_target(highest_order_sto_id):
                             warnings.warn(PossibleNonRepresentativePolymerChain(), stacklevel=1)
                         # Truncated chain: no growth or transition is possible
                         # any more. Fire the caps of every parked instance (its

@@ -362,6 +362,28 @@ class CountLawBelowEndGroups(G2RINSWarning):
         return f"{message} Token: {self.token}"
 
 
+class CountLawFitNotConverged(G2RINSWarning):
+    """The end-group mass estimated for a stochastic object of a string with a
+    count law (poisson, flory_schulz) did not settle; the last estimate is used,
+    so the masses bound to the count laws that depend on it are approximate."""
+
+    def __init__(self, end_group_mass, next_end_group_mass, token=None):
+        self.token = token
+        self.end_group_mass = end_group_mass
+        self.next_end_group_mass = next_end_group_mass
+        super().__init__(token)
+        Warning.__init__(self, end_group_mass, next_end_group_mass, token)
+
+    def __str__(self):
+        message = (
+            f"The end-group mass of this stochastic object did not converge (last estimates {self.end_group_mass:.3f} and "
+            f"{self.next_end_group_mass:.3f} g/mol); {self.end_group_mass:.3f} g/mol is used and the bound count-law masses are approximate."
+        )
+        if self.token is None:
+            return message
+        return f"{message} Token: {self.token}"
+
+
 class ForcedOvershootNoBoundary(G2RINSWarning):
     """A final explicit undershoot remained impossible because no valid
     owner-level boundary existed below the target.

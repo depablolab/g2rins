@@ -1764,7 +1764,10 @@ def test_triple_nested_repeat_unit_does_not_starve():
     on the outer target, and carry the outer declared Cl cap exactly once —
     even when the capped junction lives in a terminated grandchild's bucket
     rather than the finished child's own bucket."""
-    n_samples = 12
+    # Every level holds the repeat units drawn for it, and those units weigh 32 to several
+    # hundred g/mol, so single chains scatter widely (dispersity 1.3): 100 chains put the
+    # mean within 60 g/mol of the target.
+    n_samples = 100
     _reset_rngs(0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -1781,7 +1784,7 @@ def test_triple_nested_repeat_unit_does_not_starve():
     assert not discards, f"starvation discards returned: {[str(w.message) for w in discards]}"
     weights = np.array([Descriptors.MolWt(m) for m in molecules])
     mn = weights.mean()
-    assert 850 <= mn <= 1150, f"Mn {mn:.0f} off the 1000 outer target"
+    assert 800 <= mn <= 1200, f"Mn {mn:.0f} off the 1000 outer target"
     for i, mol in enumerate(molecules):
         chlorine_count = sum(1 for atom in mol.GetAtoms() if atom.GetSymbol() == "Cl")
         assert chlorine_count == 1, f"chain {i}: expected exactly 1 outer Cl cap, found {chlorine_count}"
@@ -1853,7 +1856,8 @@ def test_side_port_caps_via_terminal_bond_connector_lists():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
-    for seed in (1, 2, 3):  # seed 0 draws a chain without the nested unit
+    with_side_ports = 0
+    for seed in range(8):
         _reset_rngs(seed)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -1861,10 +1865,14 @@ def test_side_port_caps_via_terminal_bond_connector_lists():
         mol = g2rins.mol_graph_to_rdkit_mol(mol_graph)
         Chem.SanitizeMol(mol)
         counts = {symbol: sum(1 for atom in mol.GetAtoms() if atom.GetSymbol() == symbol) for symbol in ("N", "F", "Cl", "Br")}
-        assert counts["N"] > 0 and counts["N"] % 2 == 0, f"seed {seed}: expected NN units, found {counts['N']} nitrogens"
+        # The outer count law draws a handful of repeat units, each a plain CC or the nested
+        # block: a short chain can hold no nested block and then has no side port to cap.
+        with_side_ports += counts["N"] > 0
+        assert counts["N"] % 2 == 0, f"seed {seed}: expected whole NN units, found {counts['N']} nitrogens"
         assert counts["F"] == counts["N"] // 2, f"seed {seed}: {counts['N'] // 2} NN side ports but {counts['F']} F cap(s)"
         assert counts["Cl"] == 1, f"seed {seed}: expected exactly 1 outer Cl cap, found {counts['Cl']}"
         assert counts["Br"] == 1, f"seed {seed}: expected exactly 1 outer Br cap, found {counts['Br']}"
+    assert with_side_ports >= 5, f"only {with_side_ports} of 8 chains held a nested block"
 
 
 def test_negative_target_draw_still_terminates():
@@ -2048,13 +2056,18 @@ COUNT_LAW_BINDING_CASES = [
         id="nested-side-arm",
     ),
     pytest.param(
-        # Nested objects as alternating repeat units count one unit each at
-        # their mean mass; the chain starts with the heavier block, and the
-        # affine fit puts that alternation phase into the end mass.
+        # Nested objects as alternating repeat units count one unit each at the
+        # mean mass of the blocks built: a nested target is drawn above 1 g/mol,
+        # which lifts gauss(2200, 1000) to 2236.06 and gauss(1300, 600) to 1323.33,
+        # so a unit adds 1779.69 on average. The end groups are the initiator and
+        # the H cap, 108.140. The chain starts with the heavier block: an odd
+        # count holds half a block difference more than an even one, which is
+        # the sequence offset, (2236.06 - 1323.33) / 4 over the counts the law
+        # draws. The two were bound as one end-group mass of 336.33.
         "{[] [<]{[>] [<]C(=O)CCCCCO[>];; [<]}|gauss(2200.0, 1000.0)|[>1], [<1]{[>] [<]C(=O)C(C)O[>];; [<]}|gauss(1300.0, 600.0)|[>]; c1ccccc1CO[>]; [<,<1][H] []}|poisson(20000.0)|",
-        {0: (1750.0, 491.2)},
+        {0: (1779.69, 108.14, 228.19)},
         0.1,
-        5.0,
+        0.1,
         id="nested-repeat-units",
     ),
     pytest.param(
@@ -2127,11 +2140,14 @@ COUNT_LAW_BINDING_CASES = [
         # Nested objects three levels deep: growth enters the middle object
         # through its plain unit or through the object nested in it, and both
         # entries place it, so every level alternates its plain unit with its
-        # nested object one to one: 64.03 = (28.05 + 100) / 2 and
-        # 166.00 = (32.00 + 300) / 2, with the Cl initiator and the H cap as
-        # the outer end mass.
+        # nested object one to one. A nested instance draws at least one repeat
+        # unit (its target lies above 1 g/mol), so a poisson object of mean
+        # count c is built with c / (1 - exp(-c)) units on average: 103.71 for
+        # poisson(100) on the 30.03 unit and 303.19 for poisson(300). Hence
+        # 65.88 = (28.05 + 103.71) / 2 and 167.60 = (32.00 + 303.19) / 2, with
+        # the Cl initiator and the H cap as the outer end mass.
         TRIPLE_NESTED_SMI,
-        {2: (30.03, 0.0), 1: (64.027, 0.0), 0: (165.999, 36.458)},
+        {2: (30.03, 0.0), 1: (65.883, 0.0), 0: (167.595, 36.458)},
         0.05,
         0.05,
         id="nested-repeat-units-three-levels",
@@ -2149,11 +2165,13 @@ COUNT_LAW_BINDING_CASES = [
     pytest.param(
         # A nested repeat unit without atoms of its own: its count law is bound
         # to the mean 100 of the object nested in it, and its parent counts it
-        # as one unit of its own mean 300 next to the plain unit:
-        # 164.03 = (28.05 + 300) / 2, with the Cl initiator and the H cap as
+        # as one unit next to the plain unit, at the mass of the instances
+        # built: a nested instance draws at least one of its three units on
+        # average, 300 / (1 - exp(-3)) = 315.72. Hence
+        # 171.89 = (28.05 + 315.72) / 2, with the Cl initiator and the H cap as
         # the outer end mass.
         "{[] [<]CC[>], [<]{[>] [<]{[>] [<]NN[>];; [<]}|gauss(100, 10)|[>];; [<]}|poisson(300)|[>]; Cl[>]; [<][H] []}|poisson(3000)|",
-        {1: (100.0, 0.0), 0: (164.027, 36.458)},
+        {1: (100.0, 0.0), 0: (171.886, 36.458)},
         0.05,
         0.05,
         id="nested-object-without-own-atoms",
@@ -2164,16 +2182,22 @@ COUNT_LAW_BINDING_CASES = [
 @pytest.mark.parametrize(("smi", "expected", "unit_tol", "end_tol"), COUNT_LAW_BINDING_CASES)
 def test_count_law_bindings(smi, expected, unit_tol, end_tol):
     """The ensemble creator binds every count law to its object's mean
-    repeat-unit mass and end-group mass, both read off the generative graph."""
+    repeat-unit mass, end-group mass and sequence offset, all read off the
+    generative graph. The offset is exactly zero unless a case gives one."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
     bindings = ensemble_creator._count_law_bindings
-    assert set(bindings) == set(expected)
-    for sto_gen_id, (repeat_unit_mass, end_group_mass) in expected.items():
+    offsets = ensemble_creator._count_law_offsets
+    assert set(bindings) == set(offsets) == set(expected)
+    for sto_gen_id, (repeat_unit_mass, end_group_mass, *sequence_offset) in expected.items():
         bound_unit, bound_end = bindings[sto_gen_id]
         assert bound_unit == pytest.approx(repeat_unit_mass, abs=unit_tol), f"object {sto_gen_id}: unit mass {bound_unit:.2f}"
         assert bound_end == pytest.approx(end_group_mass, abs=end_tol), f"object {sto_gen_id}: end mass {bound_end:.2f}"
+        if sequence_offset:
+            assert offsets[sto_gen_id] == pytest.approx(sequence_offset[0], abs=end_tol), f"object {sto_gen_id}: sequence offset {offsets[sto_gen_id]:.2f}"
+        else:
+            assert offsets[sto_gen_id] == 0.0, f"object {sto_gen_id}: sequence offset {offsets[sto_gen_id]:.3g}"
 
 
 def test_count_law_bound_masses_are_the_same_in_every_build():
@@ -2258,15 +2282,20 @@ def test_weighted_ports_ensemble_carries_the_law_mean_count():
 
 def test_flory_schulz_ensemble_number_fraction():
     """flory_schulz(a) grows geometric repeat-unit counts: Mn = M_end + M_unit/a
-    and a dispersity near 2 - a."""
+    and a dispersity near 2 - a. Every chain holds exactly the count drawn, so the
+    sample has the spread of a geometric law itself: over 1000 chains its dispersity
+    is 1.89 with a standard deviation of 0.06 (the long chains decide it)."""
     smi = "{[] [<]CCO[>]; CO[>]; [<][H] []}|flory_schulz(0.05)|"
     _reset_rngs(0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        molecules = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator().create_ensemble(n_samples=300, output_format="mol")
+        molecules = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator().create_ensemble(n_samples=1000, output_format="mol")
     weights = np.array([Descriptors.MolWt(m) for m in molecules])
     mn = weights.mean()
     dispersity = (weights * weights).sum() / weights.sum() / mn
     target_mn = 32.042 + 44.053 / 0.05
     assert abs(mn - target_mn) / target_mn < 0.15, f"Mn {mn:.0f} vs {target_mn:.0f}"
-    assert 1.6 < dispersity < 2.1, f"D {dispersity:.3f}"
+    assert 1.65 < dispersity < 2.15, f"D {dispersity:.3f}"
+    # Number fraction a (1 - a)^(N - 1): one chain in twenty holds a single repeat unit.
+    single = np.mean(np.isclose(weights, 32.042 + 44.053, atol=0.01))
+    assert 0.03 < single < 0.075, f"share of one-unit chains {single:.3f}"
