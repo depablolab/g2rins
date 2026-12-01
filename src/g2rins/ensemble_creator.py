@@ -44,6 +44,7 @@ from .exception import (
     NoValidGenerationSource,
     PossibleNonRepresentativePolymerChain,
     TooManyDiscardedChains,
+    TruncatedNestedDistribution,
     UndershootSnapshotMissed,
     UnvalidatedGenerationSource,
 )
@@ -74,6 +75,10 @@ from .util import _determine_darkness_from_hex, get_global_rng
 # (A previous fixed floor of 0.25x the target MW kept a whole-molecule deepcopy
 # running on most iterations of the last quarter of every chain.)
 _LOOKAHEAD_MARGIN = 3.0
+
+# A nested distribution is reported above this overlapped mass, estimated from this many draws per distribution.
+_NESTED_OVERLAP_THRESHOLD = 0.05
+_NESTED_OVERLAP_DRAWS = 1000
 
 # Debug hook: when set to a list, sample_mol_graph appends one dict per
 # crossing / retire / finalize decision. Diagnostic only, no runtime cost
@@ -3189,6 +3194,7 @@ class EnsembleCreator:
             dict(zip(self._repeat_unit_starting_node_idx, self._repeat_unit_starting_node_weight, strict=True)),
         )
         self._statically_empty_nested_mw_sto_gen_ids = self._find_statically_empty_nested_mw_sto_gen_ids()
+        self._warn_overlapping_nested_distributions()
         if self._static_proof_supported:
             (
                 self._provably_dead_construction_states,
@@ -3313,6 +3319,57 @@ class EnsembleCreator:
                 empty_ids.add(child)
 
         return frozenset(empty_ids)
+
+    def _warn_overlapping_nested_distributions(self):
+        """Warn about the nested distributions that overlap the distribution of their parent.
+
+        A nested stochastic object draws its target molecular weight below the
+        target of a parent that stops on its mass.  The overlapped mass is the
+        probability that a free draw of the nested distribution exceeds a draw
+        of the parent's.  Every nested object is compared with its immediate
+        parent, except under a parent that stops on a repeat-unit count
+        (poisson, flory_schulz): such a parent sets no limit.
+        """
+        count_stopped = self._counted_units.count_stopped if self._counted_units is not None else frozenset()
+        # An object whose units are all nested objects holds no node of its own, so every adjacent pair of a node's tree is registered.
+        parent_of = {}
+        for _node, data in self._generative_graph.nodes(data=True):
+            tree = [int(level) for level in data["stochastic_id_tree"] if level >= 0]
+            for child, parent in zip(tree, tree[1:], strict=False):
+                if parent not in count_stopped:
+                    parent_of[child] = parent
+
+        distributions = self._distributions
+        # A private generator keeps the check out of the random stream of the chains.
+        rng = np.random.default_rng(0)
+        draws = {}
+        for sto_gen_id in sorted({*parent_of, *parent_of.values()}):
+            try:
+                # The check says nothing about a distribution by itself: a floating-point error neither warns nor raises here, it leaves a draw that is not finite.
+                with np.errstate(all="ignore"):
+                    samples = np.array([distributions[sto_gen_id].draw_mw(rng) for _ in range(_NESTED_OVERLAP_DRAWS)], dtype=float)
+            except (NotImplementedError, RuntimeError, TypeError, ValueError, ArithmeticError, Warning):
+                # A distribution that cannot draw is left to fail where it did before, when a chain asks it for a target.
+                # Warning: a caller may turn warnings into errors.
+                continue
+            if np.isfinite(samples).all():
+                draws[sto_gen_id] = samples
+
+        def largest_target_within(count_law, limit):
+            """Largest target the bounded draw of a count law reaches under a limit, -inf if it reaches none. The law's own rule:
+            a limit within floating-point roundoff of one of its masses is that mass, a limit below its end-group mass admits nothing."""
+            bounds = count_law._count_bounds(None, limit)
+            return count_law.mw_of_count(bounds[1]) if bounds is not None and bounds[0] <= bounds[1] else -math.inf
+
+        for child, parent in sorted(parent_of.items()):
+            if child not in draws or parent not in draws:
+                continue
+            limits = draws[parent]
+            if isinstance(distributions[child], CountLaw):
+                limits = np.array([largest_target_within(distributions[child], limit) for limit in limits])
+            overlapped_mass = float(np.mean(draws[child][:, None] > limits))
+            if overlapped_mass > _NESTED_OVERLAP_THRESHOLD:
+                warnings.warn(TruncatedNestedDistribution(str(distributions[child]), str(distributions[parent]), overlapped_mass, child, parent), stacklevel=2)
 
     def _find_provably_dead_construction_states(self):
         """Find ``(unit, consumed entry)`` states that must hit zero support.

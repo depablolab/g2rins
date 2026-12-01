@@ -263,6 +263,8 @@
     "hydroxyls",
     "alkylated",
     "dimethyl",
-    "lognorm"
+    "lognorm",
+    "errstate",
+    "glycolide"
   ]
 }
