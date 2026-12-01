@@ -448,6 +448,34 @@ class StochasticDistribution(StochasticGeneration):
         lower, upper = self._distribution.support()
         return (float(lower), float(upper))
 
+    def first_mw_at_or_above(self, lower: float) -> float:
+        """
+        Smallest molecular weight the distribution can draw that is not below ``lower``
+        (inf if there is none).
+        """
+        support_lower, support_upper = self.support_mw()
+        first = max(support_lower, float(lower))
+        return first if first <= support_upper else math.inf
+
+    def mean_mw_above(self, lower: float) -> float:
+        """
+        Expected molecular weight of a draw that is not below ``lower``: the mean of the
+        distribution truncated from below. It is the plain mean when nothing lies below ``lower``.
+        """
+        mean = self.mean_mw()
+        lower = float(lower)
+        parameters = getattr(self._distribution, "kwds", {})
+        if parameters.get("scale") == 0:
+            return mean
+        try:
+            kept = float(self._distribution.sf(lower))
+            if kept >= 1.0 - 1e-12 or not kept > 0.0:
+                return mean
+            truncated = float(self._distribution.expect(lambda mw: mw, lb=lower, conditional=True))
+        except (AttributeError, NotImplementedError, TypeError, ValueError, OverflowError, ArithmeticError):
+            return mean
+        return truncated if math.isfinite(truncated) and truncated >= mean else mean
+
     @classmethod
     def _default_serialize(cls: Type["StochasticDistribution"], n: int) -> Tuple[float, ...]:
         """
@@ -555,48 +583,95 @@ class CountLaw(StochasticDistribution):
     Base class for distributions over the number of repeat units of a stochastic object.
 
     The law is sampled in repeat-unit counts. A count :math:`N` becomes the
-    molecular weight :math:`M = M_{end} + N M_{unit}` once the object's mean
+    molecular weight :math:`M = M_{end} + M_{seq} + N M_{unit}` once three
+    masses are bound with :meth:`bind_repeat_unit_mass`: the object's mean
     repeat-unit mass :math:`M_{unit}` (each repeat unit together with the end
-    groups it brings along) and its fixed end-group mass :math:`M_{end}` (the
-    initiator and the caps of the ports it exposes) are bound with
-    :meth:`bind_repeat_unit_mass`. The ensemble creator derives both from the
-    generative graph before sampling; until then only the count law is known
-    and molecular weights cannot be drawn.
+    groups it brings along), its end-group mass :math:`M_{end}` (the chain
+    start and the caps of the ports it exposes, never negative) and its
+    sequence offset :math:`M_{seq}`. The offset is what the repeat units of a
+    chain weigh beyond :math:`N M_{unit}`, averaged over the counts the law
+    draws. It is zero when every repeat unit is drawn alike. Units that
+    alternate make it positive when chains start with the heavier unit and
+    negative when they start with the lighter one, because a chain with an
+    odd count holds one more of its first unit. The ensemble creator derives
+    the three masses from the generative graph before sampling; until then
+    only the count law is known and molecular weights cannot be drawn.
+
+    The sampler stops a chain on the count it drew, so a chain holds exactly
+    that many repeat units whatever they weigh; the molecular weight of a
+    count is the mean over such chains. One exception is the shortest chain:
+    the first repeat unit is placed before a chain can stop, so a draw of
+    zero repeat units is built with one. Without a sequence offset, this
+    raises the ensemble's number-average mass above :meth:`mean_mw` by
+    one repeat-unit mass times the share of zero draws.
+    No molecular weight is reported below the end-group mass: where a negative
+    sequence offset would put a small count there, the end-group mass is given.
     """
 
     _repeat_unit_mass: Optional[float] = None
     _end_group_mass: float = 0.0
+    _sequence_offset: float = 0.0
 
-    def bind_repeat_unit_mass(self, repeat_unit_mass: float, end_group_mass: float = 0.0) -> None:
+    def bind_repeat_unit_mass(self, repeat_unit_mass: float, end_group_mass: float = 0.0, sequence_offset: float = 0.0) -> None:
         """
         Binds the masses that turn repeat-unit counts into molecular weights.
 
         Args:
             repeat_unit_mass (float): Mean mass of one placed repeat unit in g/mol, end groups it opens included.
-            end_group_mass (float): Mass in g/mol the object carries at zero repeat units (initiator and its caps).
+            end_group_mass (float): Mass in g/mol of the chain start and its caps; never negative.
+            sequence_offset (float): Mean mass in g/mol by which the repeat units of a chain differ from their count times
+                                     ``repeat_unit_mass`` (units that alternate); either sign, 0 when all units are drawn alike.
         """
         repeat_unit_mass = float(repeat_unit_mass)
         end_group_mass = float(end_group_mass)
-        if not (math.isfinite(repeat_unit_mass) and repeat_unit_mass > 0) or not (math.isfinite(end_group_mass) and end_group_mass >= 0):
-            raise ValueError(f"{type(self).__name__} needs a positive repeat-unit mass and a non-negative end-group mass, got {repeat_unit_mass} and {end_group_mass}.")
+        sequence_offset = float(sequence_offset)
+        if not (math.isfinite(repeat_unit_mass) and repeat_unit_mass > 0) or not (math.isfinite(end_group_mass) and end_group_mass >= 0) or not math.isfinite(sequence_offset):
+            raise ValueError(
+                f"{type(self).__name__} needs a positive repeat-unit mass, a non-negative end-group mass and a finite sequence offset, "
+                f"got {repeat_unit_mass}, {end_group_mass} and {sequence_offset}."
+            )
         self._repeat_unit_mass = repeat_unit_mass
         self._end_group_mass = end_group_mass
+        self._sequence_offset = sequence_offset
         self._bind_count_distribution()
 
     def _bind_count_distribution(self) -> None:
         """Hook for laws whose count distribution depends on the bound masses."""
 
     def _require_binding(self) -> Tuple[float, float]:
+        """Repeat-unit mass and fixed mass of the line that turns a count into a molecular weight
+        (the end-group mass plus the sequence offset, which can lie below zero)."""
         if self._repeat_unit_mass is None:
             raise RuntimeError(f"{type(self).__name__} draws repeat-unit counts: bind the repeat-unit mass before asking for molecular weights.")
-        return self._repeat_unit_mass, self._end_group_mass
+        return self._repeat_unit_mass, self._end_group_mass + self._sequence_offset
+
+    # Floating-point spacings a molecular weight may lie from a lattice point and still be that point:
+    # the roundoff of turning a count into a mass and back, not a tolerance on the mass itself.
+    _LATTICE_ROUNDOFF_ULPS = 8.0
+
+    def mw_of_count(self, count: float) -> float:
+        """Molecular weight ``count`` repeat units stand for: the mean over chains of that count,
+        and never less than the end groups every chain carries."""
+        repeat_unit_mass, fixed_mass = self._require_binding()
+        return max(fixed_mass + float(count) * repeat_unit_mass, self._end_group_mass)
 
     def _count_at(self, mw: float) -> float:
-        """Repeat-unit count of a molecular weight; within rounding error of a lattice point it is that point's count."""
-        repeat_unit_mass, end_group_mass = self._require_binding()
-        count = (float(mw) - end_group_mass) / repeat_unit_mass
+        """Repeat-unit count of a molecular weight; a mass that is a lattice point up to
+        floating-point roundoff is that point's count, any other mass keeps its fraction."""
+        repeat_unit_mass, fixed_mass = self._require_binding()
+        mw = float(mw)
+        count = (mw - fixed_mass) / repeat_unit_mass
+        if not math.isfinite(count):
+            return count
         nearest = float(np.round(count))
-        return nearest if math.isclose(count, nearest, rel_tol=1e-9, abs_tol=1e-9) else count
+        scale = max(abs(mw), abs(fixed_mass), abs(nearest * repeat_unit_mass))
+        tolerance = self._LATTICE_ROUNDOFF_ULPS * float(np.finfo(float).eps) * scale
+        return nearest if abs(mw - (fixed_mass + nearest * repeat_unit_mass)) <= tolerance else count
+
+    def _count_support(self) -> Tuple[float, float]:
+        """Smallest and largest repeat-unit count the law draws."""
+        lower, upper = self._distribution.support()
+        return float(lower), float(upper)
 
     def mean_count(self) -> float:
         """
@@ -605,48 +680,140 @@ class CountLaw(StochasticDistribution):
         raise NotImplementedError
 
     def mean_mw(self) -> float:
-        repeat_unit_mass, end_group_mass = self._require_binding()
-        return end_group_mass + self.mean_count() * repeat_unit_mass
+        unit, fixed = self._require_binding()
+        first, _ = self._count_support()
+        if fixed + first * unit >= self._end_group_mass:
+            return self.mw_of_count(self.mean_count())
+        # All counts up to the floor carry exactly the end-group mass. Only
+        # counts above it contribute to the expected excess over that mass.
+        threshold = self._count_at(self._end_group_mass)
+        if threshold == math.inf:
+            return self._end_group_mass
+        last_at_floor = math.floor(threshold)
+        above = float(self._distribution.sf(last_at_floor))
+        if above == 0.0:
+            return self._end_group_mass
+        tail_mean = self.mw_of_count(self._mean_count_at_least(last_at_floor + 1))
+        return self._end_group_mass + above * (tail_mean - self._end_group_mass)
+
+    def _mean_count_at_least(self, first: int) -> float:
+        """Expected count given an inclusive lower bound within the count support."""
+        return float(self._distribution.expect(lb=first, conditional=True))
+
+    def mean_mw_above(self, lower: float) -> float:
+        bounds = self._count_bounds(lower, None)
+        if bounds is None or bounds[0] > bounds[1]:
+            raise EmptyTruncatedDistributionSupport(type(self).__name__, float(lower), math.inf)
+        first = int(bounds[0])
+        if first == self._count_support()[0]:
+            return self.mean_mw()
+        return self.mw_of_count(self._mean_count_at_least(first))
 
     def support_mw(self) -> Tuple[float, float]:
-        repeat_unit_mass, end_group_mass = self._require_binding()
-        lower, upper = self._distribution.support()
-        return (end_group_mass + float(lower) * repeat_unit_mass, end_group_mass + float(upper) * repeat_unit_mass)
+        lower, upper = self._count_support()
+        return (self.mw_of_count(lower), self.mw_of_count(upper))
 
-    def draw_mw(self, rng: Optional[np.random.Generator] = None, lower=None, upper=None, **kwargs: Any) -> Any:
+    def _count_bounds(self, lower, upper) -> Optional[Tuple[float, float]]:
+        """Counts with reported masses in [lower, upper], including every count at the floor."""
+        support_lower, support_upper = self._count_support()
+        try:
+            lower = -math.inf if lower is None else float(lower)
+            upper = math.inf if upper is None else float(upper)
+            if math.isnan(lower) or math.isnan(upper) or lower > upper or upper < self._end_group_mass:
+                return None
+            first = support_lower if lower <= self._end_group_mass else max(support_lower, math.ceil(self._count_at(lower)))
+            if self._sequence_offset < 0 and lower > self._end_group_mass and self.mw_of_count(first) == self._end_group_mass:
+                # Rounding back to the last clamped count must not admit part of the floor.
+                first = math.floor(self._count_at(self._end_group_mass)) + 1
+            last = support_upper if upper == math.inf else min(support_upper, math.floor(self._count_at(upper)))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return first, last
+
+    def first_mw_at_or_above(self, lower: float) -> float:
+        """Smallest molecular weight the law can draw that is not below ``lower`` (inf if there is none)."""
+        bounds = self._count_bounds(lower, None)
+        if bounds is None or bounds[0] > bounds[1]:
+            return math.inf
+        return self.mw_of_count(bounds[0])
+
+    def draw_count(self, rng: Optional[np.random.Generator] = None, lower=None, upper=None, **kwargs: Any) -> float:
         """
-        Draws a repeat-unit count and returns the molecular weight it corresponds to.
-        Bounds are molecular weights; they are mapped onto the count lattice, where a bound
-        within rounding error of a lattice point includes that point.
+        Draws a repeat-unit count. Bounds are molecular weights; they are mapped onto the count
+        lattice, where a bound that is a lattice point up to floating-point roundoff includes
+        that point. An interval that holds no count the law can draw raises
+        EmptyTruncatedDistributionSupport before anything is sampled.
         """
-        repeat_unit_mass, end_group_mass = self._require_binding()
+        self._require_binding()
         if rng is None:
             rng = get_global_rng()
         if lower is None and upper is None:
-            count = float(self._distribution.rvs(random_state=rng, **kwargs))
-        else:
-            count_lower = None if lower is None else self._count_at(lower)
-            count_upper = None if upper is None else self._count_at(upper)
+            return float(self._distribution.rvs(random_state=rng, **kwargs))
+
+        def empty_support() -> EmptyTruncatedDistributionSupport:
+            # Report the bounds as they were asked for, in g/mol, not their repeat-unit counts.
             try:
-                count = self._draw_bounded_mw(self._distribution, rng, count_lower, count_upper, kwargs)
-            except EmptyTruncatedDistributionSupport:
-                # Report the bounds as they were asked for, in g/mol, not their repeat-unit counts.
-                raise EmptyTruncatedDistributionSupport(type(self).__name__, -math.inf if lower is None else float(lower), math.inf if upper is None else float(upper)) from None
-        return end_group_mass + count * repeat_unit_mass
+                return EmptyTruncatedDistributionSupport(type(self).__name__, -math.inf if lower is None else float(lower), math.inf if upper is None else float(upper))
+            except (TypeError, ValueError, OverflowError):
+                return EmptyTruncatedDistributionSupport(type(self).__name__, math.nan, math.nan)
+
+        bounds = self._count_bounds(lower, upper)
+        if bounds is None or bounds[0] > bounds[1]:
+            raise empty_support()
+        first, last = bounds
+        try:
+            return float(self._draw_bounded_mw(self._distribution, rng, first, last, kwargs))
+        except EmptyTruncatedDistributionSupport:
+            raise empty_support() from None
+
+    def draw_mw(self, rng: Optional[np.random.Generator] = None, lower=None, upper=None, **kwargs: Any) -> Any:
+        """
+        Draws a repeat-unit count and returns the molecular weight it corresponds to
+        (see :meth:`draw_count` for the bounds).
+        """
+        return self.mw_of_count(self.draw_count(rng, lower, upper, **kwargs))
 
     def prob_mw(self, mw: Union[float, "RememberAdd"], **kwargs: Any) -> float:
         """
-        Probability density per g/mol at a molecular weight: the probability of the nearest
-        repeat-unit count spread over one repeat-unit mass, so that it compares with the
-        continuous laws. For a RememberAdd range, the probability of the counts it covers.
+        Probability density per g/mol at a molecular weight: the probability of the reported
+        mass nearest to it, spread over one repeat-unit mass so that it compares with the
+        continuous laws. For a RememberAdd range, the exact probability of a reported mass in
+        (previous, value]. Both read the masses the law reports: the counts a negative sequence
+        offset lifts to the end-group mass are found at that mass together, and nothing lies
+        below it. Between the end-group mass and the first mass above it the density takes the
+        nearer of the two (a convention: the range form needs none).
         """
-        repeat_unit_mass, end_group_mass = self._require_binding()
+        repeat_unit_mass, fixed_mass = self._require_binding()
+        last_at_floor = self._last_count_at_the_floor()
         if isinstance(mw, RememberAdd):
-            previous = math.floor(self._count_at(mw.previous))
-            current = math.floor(self._count_at(mw.value))
-            return float(self._distribution.cdf(current, **kwargs) - self._distribution.cdf(previous, **kwargs))
-        count = int(round((float(mw) - end_group_mass) / repeat_unit_mass))
+
+            def reported_up_to(mass) -> float:
+                """Probability of a reported mass at or below ``mass``."""
+                if last_at_floor is not None and mass < self._end_group_mass:
+                    return 0.0
+                return float(self._distribution.cdf(math.floor(self._count_at(mass)), **kwargs))
+
+            return reported_up_to(mw.value) - reported_up_to(mw.previous)
+        mw = float(mw)
+        count = int(round((mw - fixed_mass) / repeat_unit_mass))
+        if last_at_floor is not None:
+            if mw < self._end_group_mass:
+                return 0.0
+            # The reported masses are the end-group mass and the line above it: the nearest of them.
+            first_above = fixed_mass + (last_at_floor + 1) * repeat_unit_mass
+            if mw < 0.5 * (self._end_group_mass + first_above):
+                return float(self._distribution.cdf(last_at_floor, **kwargs)) / repeat_unit_mass
+            count = max(count, last_at_floor + 1)
         return float(self._distribution.pmf(count, **kwargs)) / repeat_unit_mass
+
+    def _last_count_at_the_floor(self) -> Optional[int]:
+        """Largest count reported at the end-group mass because a negative sequence offset puts
+        the smallest counts below it; None where no count is lifted."""
+        repeat_unit_mass, fixed_mass = self._require_binding()
+        first, _ = self._count_support()
+        if fixed_mass + first * repeat_unit_mass >= self._end_group_mass:
+            return None
+        return math.floor(self._count_at(self._end_group_mass))
 
 
 class FlorySchulz(CountLaw):
@@ -739,6 +906,10 @@ class FlorySchulz(CountLaw):
 
     def mean_count(self) -> float:
         return 1.0 / self._fls_a
+
+    def _mean_count_at_least(self, first: int) -> float:
+        # After surviving first - 1 units the remaining length is still geometric.
+        return first - 1 + self.mean_count()
 
 
 StochasticDistribution._known_distributions.append(FlorySchulz)
@@ -1198,6 +1369,19 @@ class LogNormal(StochasticDistribution):
     def mean_mw(self) -> float:
         return float(self._M)
 
+    def mean_mw_above(self, lower: float) -> float:
+        mean = self.mean_mw()
+        lower = float(lower)
+        if math.isnan(lower) or lower == math.inf:
+            raise EmptyTruncatedDistributionSupport(type(self).__name__, lower, math.inf)
+        if lower <= 0.0 or self._D <= 1.0 or mean <= 0.0:
+            return mean
+        # Weighting a log-normal density by mass shifts its normal variate by sigma.
+        sigma = math.sqrt(math.log(self._D))
+        z = (math.log(lower) - math.log(mean)) / sigma + sigma / 2
+        log_tail_ratio = special.log_ndtr(sigma - z) - special.log_ndtr(-z)
+        return math.exp(math.log(mean) + log_tail_ratio)
+
     def support_mw(self) -> Tuple[float, float]:
         return (0.0, math.inf)
 
@@ -1236,7 +1420,12 @@ class Poisson(CountLaw):
     repeat-unit and end-group masses are bound (see :class:`CountLaw`), so the
     dispersity is :math:`1 + M_{unit} (M_n - M_{end}) / M_n^2`, which is
     :math:`1 + M_{unit} / M_n` for light end groups. An :math:`M_n` at or below
-    :math:`M_{end}` is read as zero repeat units.
+    :math:`M_{end}` is read as zero repeat units, whatever the sequence offset
+    :math:`M_{seq}`. Above :math:`M_{end}` the mean count is
+    :math:`(M_n - M_{end} - M_{seq}) / M_{unit}`, so with a negative offset it
+    jumps at that threshold from zero to :math:`-M_{seq} / M_{unit}` (about 0.129
+    blocks for a multiblock with a mean block of 4000.114 g/mol and an offset of
+    -516.927 g/mol).
 
     The textual representation of this distribution is: `poisson(Mn)`
     """
@@ -1264,9 +1453,39 @@ class Poisson(CountLaw):
     def _bind_count_distribution(self) -> None:
         self._distribution = stats.poisson(mu=self.mean_count())
 
+    def _count_support(self) -> Tuple[float, float]:
+        # A zero mean leaves one outcome, zero repeat units; scipy still reports an open upper end for it.
+        if self.mean_count() == 0.0:
+            return 0.0, 0.0
+        return super()._count_support()
+
     def mean_count(self) -> float:
-        repeat_unit_mass, end_group_mass = self._require_binding()
-        return max((self._Mn - end_group_mass) / repeat_unit_mass, 0.0)
+        repeat_unit_mass, fixed_mass = self._require_binding()
+        # No chain is lighter than its end groups: a target at or below them is zero repeat units,
+        # also where a negative sequence offset puts the line of the masses below the target.
+        if self._Mn <= self._end_group_mass:
+            return 0.0
+        return max((self._Mn - fixed_mass) / repeat_unit_mass, 0.0)
+
+    def _mean_count_at_least(self, first: int) -> float:
+        mean = self.mean_count()
+        # n P(N=n) = mean * P(N=n-1) for Poisson counts.
+        tail = self._distribution.sf(first - 1)
+        if tail >= np.finfo(float).tiny:
+            return mean * (self._distribution.sf(first - 2) / tail)
+        # In the far upper tail even the survival function can underflow.
+        # Normalize the tail relative to P(N=first) via successive PMF ratios.
+        weight = total = 1.0
+        excess = 0.0
+        step = 0
+        while True:
+            step += 1
+            weight *= mean / (first + step)
+            total += weight
+            updated = excess + step * weight
+            if updated == excess:
+                return first + excess / total
+            excess = updated
 
     @classmethod
     def default_serialize(cls) -> Tuple[float, ...]:

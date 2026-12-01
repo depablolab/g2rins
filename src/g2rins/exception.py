@@ -82,12 +82,16 @@ class GenerationError(G2RINSError):
 
 
 class DoubleBondSymbolDefinition(GenerationError):
-    def __init__(self, partial_graph, symbol, bond_attributes):
+    def __init__(self, partial_graph, symbol, bond_attributes, ring_bond_symbols=None):
         self.partial_graph = partial_graph
         self.symbol = symbol
         self.bond_attributes = bond_attributes
+        self.ring_bond_symbols = ring_bond_symbols
 
     def __str__(self):
+        if self.ring_bond_symbols is not None:
+            ring_bond_idx, opening_symbol, closing_symbol = self.ring_bond_symbols
+            return f"The two digits of ring closure {ring_bond_idx} write bond symbols that do not describe the same bond: {opening_symbol} on the first digit and {closing_symbol} on the second. Write the symbol on one digit only or the same symbol on both; the cis/trans symbols / and \\ are read along the string, so on the two digits one must be / and the other \\."
         return f"{self.partial_graph}, {self.symbol}, {self.bond_attributes}"
 
 
@@ -239,14 +243,15 @@ class StochasticMissingPath(ParsingWarning):
         return f"The stochastic object {str(self.token)} defines that it can be entered via the bond connector in position {str(self.source_bc_pos)} as defined by the left terminal connector. However, when entered there there is no path to reach any of the exit bond connectors as defined by the right terminal bond connector."
 
 
-class IncompatibleBondTypeBondConnector(ParsingWarning):
-    def __init__(self, bond_type_lhs, bond_type_rhs):
+class IncompatibleBondTypeBondConnector(ParsingError):
+    def __init__(self, bond_type_lhs, bond_type_rhs, written_path):
         super().__init__(None)
         self.bond_type_lhs = bond_type_lhs
         self.bond_type_rhs = bond_type_rhs
+        self.written_path = written_path
 
     def __str__(self):
-        return f"There is a connection between bond connectors with different bond types, the left is {str(self.bond_type_lhs)} and the right is {str(self.bond_type_rhs)}. There will be no generation path, since the bond type is undefined. This maybe an incorrect input G2RINS string, check the bond types for compatibility around the bond connectors: connecting bond connectors have of same type i.e. '[<]=CC[>]' is invalid, since it connects a double bond = with a single bond implicit `-`, correct would be `[<]=CC=[>]`."
+        return f"Two bond connectors that bond to each other join bonds of different order, so the bond between their atoms is undefined. Written from one atom to the other, through the bond connectors: {self.written_path}, where a bond written without a symbol is single. The two bonds leading to connecting bond connectors and any symbol written between the bond connectors must have the same order (the cis/trans symbols / and \\ are single bonds): '[<]=CC[>]' joins a double bond with an implicit single bond, '[<]=CC=[>]' is consistent."
 
 
 class UnvalidatedGenerationSource(G2RINSWarning):
@@ -356,6 +361,28 @@ class CountLawBelowEndGroups(G2RINSWarning):
         message = (
             f"This count law asks for no more mass than the end groups of its stochastic object carry ({self.end_group_mass:.1f} g/mol), "
             "so it is read with zero repeat units and the sampler builds the shortest chains it can."
+        )
+        if self.token is None:
+            return message
+        return f"{message} Token: {self.token}"
+
+
+class CountLawFitNotConverged(G2RINSWarning):
+    """The end-group mass estimated for a stochastic object of a string with a
+    count law (poisson, flory_schulz) did not settle; the last estimate is used,
+    so the masses bound to the count laws that depend on it are approximate."""
+
+    def __init__(self, end_group_mass, next_end_group_mass, token=None):
+        self.token = token
+        self.end_group_mass = end_group_mass
+        self.next_end_group_mass = next_end_group_mass
+        super().__init__(token)
+        Warning.__init__(self, end_group_mass, next_end_group_mass, token)
+
+    def __str__(self):
+        message = (
+            f"The end-group mass of this stochastic object did not converge (last estimates {self.end_group_mass:.3f} and "
+            f"{self.next_end_group_mass:.3f} g/mol); {self.end_group_mass:.3f} g/mol is used and the bound count-law masses are approximate."
         )
         if self.token is None:
             return message
@@ -580,3 +607,27 @@ class IncompleteStochasticGeneration(G2RINSError):
         if num_bonds == 0:
             return f"Incomplete Stochastic Generation: since there are {num_bonds} open bonds this may be intended. You can catch this exception and use the `atom_graph` property as a result."
         return f"Incomplete Stochastic Generation: {num_bonds} are still unaccounted for this is likely an imprecise G2RINS string or a bug."
+
+
+class InvalidChiralityOrder(ParsingError):
+    def __str__(self):
+        return f"The chirality specification {self.token} has an order outside the range of its class (TH and AL 1-2, SP 1-3, TB 1-20, OH 1-30)."
+
+
+def _join(words):
+    words = list(words)
+    return " and ".join(filter(None, [", ".join(words[:-1]), words[-1]]))
+
+
+class IsomerSymbolsNotInGraph(G2RINSWarning):
+    """The string writes isotope, chirality or cis/trans symbols; the generative graph does not encode them yet."""
+
+    def __str__(self):
+        return f"The string writes {_join(self.token)} symbols. The generative graph does not encode isotopes, chirality or cis/trans marks yet (available soon), so its nodes and edges carry none of them."
+
+
+class IsomerSymbolsIgnoredInGeneration(G2RINSWarning):
+    """The string writes isotope, chirality or cis/trans symbols; generation does not apply them yet."""
+
+    def __str__(self):
+        return f"The string writes {_join(self.token)} symbols. Generation does not apply isotopes, chirality or cis/trans marks yet (available soon), so the sampled molecules carry none of them."
