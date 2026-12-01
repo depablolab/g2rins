@@ -4,6 +4,8 @@ Notable, user-visible changes to G²RINS. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-01
+
 ### Added
 
 - `CONTRIBUTING.md`, `CITATION.cff`, this changelog, issue forms, and a pull request template.
@@ -49,5 +51,6 @@ Notable, user-visible changes to G²RINS. The format is based on [Keep a Changel
 
 Initial public release.
 
-[Unreleased]: https://github.com/depablolab/g2rins/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/depablolab/g2rins/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/depablolab/g2rins/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/depablolab/g2rins/tree/v1.0.0

@@ -39,10 +39,10 @@ G²RINS is described in our ChemRxiv preprint:
 
 Requires Python ≥ 3.10.
 
-Install the tagged v1.0.0 release directly from GitHub:
+Install the tagged v1.0.1 release directly from GitHub:
 
 ```bash
-pip install "g2rins @ git+https://github.com/depablolab/g2rins.git@v1.0.0"
+pip install "g2rins @ git+https://github.com/depablolab/g2rins.git@v1.0.1"
 ```
 
 To install the latest development version from `main`:
