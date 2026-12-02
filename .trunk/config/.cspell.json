@@ -265,6 +265,12 @@
     "dimethyl",
     "lognorm",
     "errstate",
-    "glycolide"
+    "glycolide",
+    "triblock",
+    "PHEMA",
+    "Pluronic",
+    "cyanopentanoate",
+    "corrcoef",
+    "triblocks"
   ]
 }

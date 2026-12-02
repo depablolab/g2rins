@@ -604,6 +604,14 @@ class CountLaw(StochasticDistribution):
     zero repeat units is built with one. Without a sequence offset, this
     raises the ensemble's number-average mass above :meth:`mean_mw` by
     one repeat-unit mass times the share of zero draws.
+    The other exception is a :class:`Poisson` object whose chains all start
+    from one nested stochastic object and whose repeat units hold no nested
+    object. Its law is that of everything grown up to its level and the
+    nested initiator differs in mass from chain to chain, so the sampler
+    grows each chain to the molecular weight of the drawn count, as it does
+    for the laws over molecular weight. Every other object with a nested
+    initiator stops on its count, and the spread of the nested initiator adds
+    to that of the whole chain.
     No molecular weight is reported below the end-group mass: where a negative
     sequence offset would put a small count there, the end-group mass is given.
     """
@@ -1416,7 +1424,7 @@ class Poisson(CountLaw):
 
     The parameter is the number-average molecular weight :math:`M_n` of the whole
     stochastic object in g/mol, end groups included. The number of repeat units
-    follows a Poisson law of mean :math:`(M_n - M_{end}) / M_{unit}` once the
+    drawn follows a Poisson law of mean :math:`(M_n - M_{end}) / M_{unit}` once the
     repeat-unit and end-group masses are bound (see :class:`CountLaw`), so the
     dispersity is :math:`1 + M_{unit} (M_n - M_{end}) / M_n^2`, which is
     :math:`1 + M_{unit} / M_n` for light end groups. An :math:`M_n` at or below
@@ -1426,6 +1434,11 @@ class Poisson(CountLaw):
     jumps at that threshold from zero to :math:`-M_{seq} / M_{unit}` (about 0.129
     blocks for a multiblock with a mean block of 4000.114 g/mol and an offset of
     -516.927 g/mol).
+
+    The sampler normally stops a chain on the count drawn for it.
+    :class:`CountLaw` describes the two exceptions: the shortest chain, and
+    the block grown from a nested stochastic object, which grows to the
+    molecular weight of the drawn count instead.
 
     The textual representation of this distribution is: `poisson(Mn)`
     """
