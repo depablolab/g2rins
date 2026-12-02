@@ -605,7 +605,7 @@ class CountLaw(StochasticDistribution):
     raises the ensemble's number-average mass above :meth:`mean_mw` by
     one repeat-unit mass times the share of zero draws.
     The other exception is a :class:`Poisson` object whose chains all start
-    from a nested stochastic object and whose repeat units hold no nested
+    from one nested stochastic object and whose repeat units hold no nested
     object. Its law is that of everything grown up to its level and the
     nested initiator differs in mass from chain to chain, so the sampler
     grows each chain to the molecular weight of the drawn count, as it does

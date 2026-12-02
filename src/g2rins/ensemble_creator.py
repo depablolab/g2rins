@@ -482,7 +482,7 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
     one repeat unit the sampler places before it can stop.
 
     The sampler stops an instance of a bound count law on the count drawn for
-    it, with one exception: a Poisson object whose chains all start from a
+    it, with one exception: a Poisson object whose chains all start from one
     nested object and whose repeat units hold no nested object (a block grown
     from a macroinitiator). The law of such an object is that of everything
     grown up to its level, and the nested initiator differs in mass from chain
@@ -490,8 +490,9 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
     as under a mass law, and that weight limits the targets of the objects
     nested in it. Every other object with a nested initiator keeps the count
     stop: a flory_schulz object, an object that also starts from an initiator
-    of its own level, and an object with a nested object in or as a repeat
-    unit. The spread of its nested initiator adds to that of the whole chain.
+    of its own level or from a second nested object, and an object with a
+    nested object in or as a repeat unit. The spread of its nested initiator
+    adds to that of the whole chain.
     """
     if not any(isinstance(distribution, CountLaw) for distribution in distributions):
         return {}, {}, None
@@ -547,7 +548,7 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
 
     uncounted_nodes = set()  # entry nodes of unit pieces that ride with a repeat unit instead of being one
     carried = {}  # object -> nested objects that ride with one of its repeat units
-    count_stopped = set()  # objects with a resolved count law whose instances stop on the drawn count: all but Poisson blocks grown from a nested object
+    count_stopped = set()  # objects with a resolved count law whose instances stop on the drawn count: all but Poisson blocks grown from one nested object
     mean_mass = {}  # object -> expected mass of one instance
     exposed = {}  # object -> {port: expected open ports that continue outside the object}
     bindings = {}
@@ -1317,16 +1318,16 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
                 warnings.warn(CountLawBelowEndGroups(end_group_mass, str(distribution)), stacklevel=3)
             bindings[sto_id] = (slope, end_group_mass)
             offsets[sto_id] = offset
-            # One kind of object leaves the count stop: a Poisson object whose chains all start from a nested object
+            # One kind of object leaves the count stop: a Poisson object whose chains all start from one nested object
             # and whose repeat units hold no nested object. Its law is that of everything grown up to its level and
             # the nested initiator differs in mass from chain to chain, so it grows to the mass of its drawn count,
             # like an object with a mass law. Every other object stops on the count itself, with a nested initiator
-            # too: a flory_schulz law is one of the object's own repeat units, chains that also start from an
-            # initiator of this level share one count, and a nested object in or as a repeat unit needs the count
-            # stop (the sampler places the atoms after it only on a level that reached its count, and a mass target
-            # would cut the targets of nested repeat units).
-            start_kinds = {start[0] for (level, start), share in start_share.items() if level == sto_id and share > 0}
-            grows_to_its_mass = isinstance(distribution, Poisson) and start_kinds == {"child"} and not (placed_children or carried_children)
+            # too: a flory_schulz law is one of the object's own repeat units, chains that start from different
+            # initiators (one of this level and a nested one, or two nested ones) share one count, and a nested
+            # object in or as a repeat unit needs the count stop (the sampler places the atoms after it only on a
+            # level that reached its count, and a mass target would cut the targets of nested repeat units).
+            chain_starts = [start for (level, start), share in start_share.items() if level == sto_id and share > 0]
+            grows_to_its_mass = isinstance(distribution, Poisson) and len(chain_starts) == 1 and chain_starts[0][0] == "child" and not (placed_children or carried_children)
             if not grows_to_its_mass:
                 count_stopped.add(sto_id)
             # What a parent sees is the mass of the chains built, not the law's mean: they differ at small counts.
@@ -3351,7 +3352,7 @@ class EnsembleCreator:
         probability that a free draw of the nested distribution exceeds a draw
         of the parent's.  Every nested object is compared with its immediate
         parent, except under a parent that stops on a repeat-unit count
-        (a resolved flory_schulz, and a resolved poisson unless its chains all start from a nested
+        (a resolved flory_schulz, and a resolved poisson unless its chains all start from one nested
         object and none of its repeat units holds one): such a parent sets no
         limit.
         """

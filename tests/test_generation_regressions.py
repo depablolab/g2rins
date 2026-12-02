@@ -2481,6 +2481,10 @@ PEG_AZO_MACROINITIATOR_PMMA = "{[] [<]CC(C)(C(=O)OC)[>]; {[] [<]CCO[>]; CO[>]; [
 PEG_MACROINITIATOR_PEG_METHACRYLATE_BRUSH = "{[] [<]CC(C)(C(=O)O{[>] [<]CCO[>];; [<]}|poisson(400)|C)[>]; {[] [<]CCO[>]; CO[>]; [<]}|poisson(2000)|C(=O)C(C)(C)[>]; [<]Br []}|poisson(12000)|"
 # PMMA grown by ATRP in one pot from ethyl 2-bromoisobutyrate and from a methoxy-PEG 5000 2-bromoisobutyrate macroinitiator, about 74 units.
 PMMA_FROM_TWO_INITIATORS = "{[] [<]CC(C)(C(=O)OC)[>]; CCOC(=O)C(C)(C)[>], {[] [<]CCO[>]; CO[>]; [<]}|poisson(5000)|C(=O)C(C)(C)[>]; [<]Br []}|poisson(10000)|"
+# PMMA grown by ATRP in one pot from a methoxy-PEG 750 and a methoxy-PEG 5000 2-bromoisobutyrate macroinitiator, about 70 units.
+PMMA_FROM_A_SHORT_AND_A_LONG_PEG_MACROINITIATOR = (
+    "{[] [<]CC(C)(C(=O)OC)[>]; {[] [<]CCO[>]; CO[>]; [<]}|poisson(750)|C(=O)C(C)(C)[>], {[] [<]CCO[>]; CO[>]; [<]}|poisson(5000)|C(=O)C(C)(C)[>]; [<]Br []}|poisson(10000)|"
+)
 # mPEG 2000 in a poly(propylene oxide) diblock that is given 2300 g/mol, too close to the block: 11% of the block's draws exceed the diblock's.
 OVERLAPPING_PEG_PPO_DIBLOCK = "{[] [<]CC(C)O[>]; {[] [<]CCO[>]; CO[>]; [<]}|gauss(2000.0, 200.0)|[>]; [<][H] []}|poisson(2300.0)|"
 # Poly(dimethylsiloxane) from the anionic ring-opening of D3: n-butyl start, trimethylsilyl end.
@@ -3442,6 +3446,30 @@ def test_chains_from_a_small_and_a_nested_initiator_hold_the_drawn_count_alike(c
         placed = len(molecule.GetSubstructMatches(methacrylate))
         assert placed == _outer_draw(count_law_draws), f"seed {seed}"
         units[molecule.HasSubstructMatch(ethylene_oxide)].append(placed)
+    assert min(len(units[True]), len(units[False])) >= 8
+    assert abs(np.mean(units[True]) - np.mean(units[False])) < 10, f"{np.mean(units[True]):.1f} and {np.mean(units[False]):.1f} units"
+
+
+def test_chains_from_two_nested_initiators_hold_the_drawn_count_alike(count_law_draws):
+    """An object whose chains start from two different nested objects stops on its count, as one
+    that also starts from a small initiator does. PMMA grown in one pot from a methoxy-PEG 750
+    and a methoxy-PEG 5000 macroinitiator, poisson(10000): every chain holds the methyl
+    methacrylate units drawn for it, about 70, on either macroinitiator. Grown to the mass of the
+    count instead, the chains on the heavier macroinitiator held fewer units: 91.8 on the PEG 750
+    and 49.8 on the PEG 5000 in 120 chains."""
+    ensemble_creator = _quiet_creator(PMMA_FROM_A_SHORT_AND_A_LONG_PEG_MACROINITIATOR)
+    assert ensemble_creator._counted_units.count_stopped == set(ensemble_creator._count_law_bindings) == {0, 1, 2}
+    methacrylate = Chem.MolFromSmarts("[$([CX4][CH3])]C(=O)O[CH3]")
+    ether = Chem.MolFromSmarts("[CH2][OX2][CH2]")
+    units = {True: [], False: []}  # on the PEG 5000 and on the PEG 750 macroinitiator
+    for seed in range(30):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        placed = len(molecule.GetSubstructMatches(methacrylate))
+        assert placed == _outer_draw(count_law_draws), f"seed {seed}"
+        units[len(molecule.GetSubstructMatches(ether)) > 50].append(placed)  # about 15 and 110 ether links
     assert min(len(units[True]), len(units[False])) >= 8
     assert abs(np.mean(units[True]) - np.mean(units[False])) < 10, f"{np.mean(units[True]):.1f} and {np.mean(units[False]):.1f} units"
 
