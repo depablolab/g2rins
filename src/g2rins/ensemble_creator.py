@@ -926,9 +926,13 @@ def _unit_hydrogen_counts(generative_graph, unit_nodes, bond_orders):
             if u == v or u not in valence or v not in valence or pair in bonded_pairs or not is_static_edge(data):
                 continue
             bonded_pairs.add(pair)
+            # RDKit gives the aromatic flag precedence over a written '='.
+            # Count the sigma bond here and the pi contribution below.
+            aromatic = data.get(_AROMATIC_NAME, False)
+            order = 1 if aromatic else data.get(_BOND_TYPE_NAME, 1)
             for atom in pair:
-                valence[atom] += data.get(_BOND_TYPE_NAME, 1)
-            if data.get(_AROMATIC_NAME, False):
+                valence[atom] += order
+            if aromatic:
                 aromatic_atoms.update(pair)
         for atom in aromatic_atoms:
             valence[atom] += 1

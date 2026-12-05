@@ -41,6 +41,7 @@ JUNCTION_ORDER_CASES = [
     pytest.param(BRANCHED_POLYENE, {"I0": "C=[*:1]", "R0": "[*:1]=CC([*:2])=[*:3]", "T0": "[*:1]=C", "T1": "[*:1]C"}, id="double-on-split-atom"),
     # A star is a non-ring dummy: a ring-to-ring junction bonds it singly.
     pytest.param(POLYPHENYLENE, {"I0": "[H][*:1]", "R0": "[*:1]c1ccc([*:2])cc1", "T0": "[*:1][H]"}, id="aromatic"),
+    pytest.param("{[] [<]c1=cc=cc=c1[>]; [H][>]; [<][H] []}|gauss(600, 60)|", {"I0": "[H][*:1]", "R0": "[*:1]c1ccccc1[*:2]", "T0": "[*:1][H]"}, id="phenylene-explicit-double-bonds"),
 ]
 
 # Keep every input, including ordinary units that can expose an over-strict
