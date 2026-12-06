@@ -2296,8 +2296,9 @@ def test_create_ensemble_json_file_mol_graph_chains(tmp_path):
     assert data["format"]["chain_format"] == "mol_graph"
     stored_chains = data["ensemble"]["chains"]
     assert len(stored_chains) == 2
-    node_keys = ["id", "atomic_num", "is_connector_placeholder", "aromatic", "charge", "num_explicit_h", "chiral", "isotope", "origin_idx"]
-    edge_keys = ["source", "target", "bond_type", "aromatic", "cis_trans_mark", "chiral_neighbor_rank"]
+    # The file also writes the two halves of an atom's name.
+    node_keys = ["id", "atomic_num", "is_connector_placeholder", "aromatic", "charge", "num_explicit_h", "chiral", "isotope", "origin_idx", "unit_index", "unit_atom", "chiral_neighbors"]
+    edge_keys = ["source", "target", "bond_type", "aromatic", "cis_trans_mark", "cis_trans_from"]
     for chain_data, chain_graph in zip(stored_chains, chains, strict=True):
         # The file carries the atom and bond attributes plus the template
         # provenance, in a fixed key order, and no sampler bookkeeping.
@@ -2307,9 +2308,10 @@ def test_create_ensemble_json_file_mol_graph_chains(tmp_path):
         assert set(restored.nodes) == set(chain_graph.nodes)
         assert {frozenset(edge) for edge in restored.edges} == {frozenset(edge) for edge in chain_graph.edges}
         for node, attributes in restored.nodes(data=True):
-            assert attributes == {key: chain_graph.nodes[node][key] for key in node_keys[1:]}
+            # The two stereo references are written for every atom and bond, null where there is none.
+            assert attributes == {key: chain_graph.nodes[node].get(key) for key in node_keys[1:]}
         for u, v, attributes in restored.edges(data=True):
-            assert attributes == {key: chain_graph.edges[u, v][key] for key in edge_keys[2:]}
+            assert attributes == {key: chain_graph.edges[u, v].get(key) for key in edge_keys[2:]}
     for chain_sequences in data["ensemble"]["sequences"]:
         for sequence in chain_sequences:
             assert sequence and all(isinstance(unit, str) for unit in sequence)

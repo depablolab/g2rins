@@ -9,6 +9,7 @@ import multiprocessing.spawn
 import os
 import pickle
 import warnings
+import weakref
 from collections import Counter, OrderedDict, deque
 from collections.abc import Collection, Iterable, Sequence
 from contextlib import contextmanager
@@ -50,8 +51,10 @@ from .generative_graph import (
     _BOND_TYPE_NAME,
     _CHIRAL_NAME,
     _CHIRAL_NEIGHBOR_RANK_NAME,
+    _CHIRAL_UNPAIRED_RANKS_NAME,
     _CIS_TRANS_FLIP_NAME,
     _CIS_TRANS_MARK_NAME,
+    _CONNECTOR_MARK_NAME,
     _CONNECTOR_PLACEHOLDER_NAME,
     _DERIVED_NODE_FIELDS,
     _EDGE_STOCHASTIC_ID_NAME,
@@ -860,6 +863,138 @@ def _bond_records(bond_counts, origin_endpoint, origin_node):
     ]
 
 
+_CHIRAL_NEIGHBORS_NAME = "chiral_neighbors"
+_CIS_TRANS_FROM_NAME = "cis_trans_from"
+# Which placed unit an atom belongs to, and which atom of that unit it is. Together they name the atom in stereo references.
+_UNIT_INDEX_NAME = "unit_index"
+_UNIT_ATOM_NAME = "unit_atom"
+# A sequence stub or a unit star has no unit: it is named by this tag and its connection index.
+_CONNECTION_NAME = "connection"
+_IMPLICIT_NEIGHBOR = "implicit"
+# Sampler bookkeeping of a chiral atom: {written position: index in chiral_neighbors}.
+_CHIRAL_SLOT_NAME = "chiral_slot"
+# Sampler bookkeeping of a connector placeholder: the atom its connector reached.
+_REALIZED_PARTNER_NAME = "realized_partner"
+
+
+_UNIT_ATOM_OF_NODE = weakref.WeakKeyDictionary()
+
+
+def _unit_atom_of_node(generative_graph):
+    """Template node -> its position in its unit, in the order derive_unit_labels lists the unit. Kept per graph."""
+    try:
+        return _UNIT_ATOM_OF_NODE[generative_graph]
+    except KeyError:
+        labels = derive_unit_labels(generative_graph)
+        positions = {node: index for nodes in labels.unit_nodes.values() for index, node in enumerate(nodes)}
+        _UNIT_ATOM_OF_NODE[generative_graph] = positions
+        return positions
+
+
+def _holds_hydrogen_and_lone_pair(generative_graph, node):
+    """
+    True for an atom with two written neighbors that binds exactly one hydrogen when both are bonded.
+
+    Such an atom has a lone pair at its fourth position (the phosphorus of a secondary phosphine, C[P@H]C). With
+    two hydrogens (C[C@H]C read by valence) or none, the two neighbors leave nothing for a mark to tell apart.
+    """
+    node_data = generative_graph.nodes[node]
+    order_at = dict.fromkeys(node_data.get(_CHIRAL_UNPAIRED_RANKS_NAME, ()), 1)
+    for own, edges in ((0, generative_graph.out_edges(node, data=True)), (1, generative_graph.in_edges(node, data=True))):
+        for _u, _v, data in edges:
+            if data.get(_BOND_TYPE_NAME, 1) != 0:
+                order_at[data.get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[own]] = data.get(_BOND_TYPE_NAME, 1)
+    if len(order_at) != 2:
+        return False
+    return _infer_hydrogen_count(node_data["atomic_num"], node_data.get("charge", 0), sum(order_at.values()), -1, node_data.get(_AROMATIC_NAME, False)) == 1
+
+
+def _chiral_neighbor_slots(generative_graph, node):
+    """
+    Slots of a chiral template atom: ``({written position: index}, neighbors)``.
+
+    ``neighbors`` is the atom's neighbor list in writing order with every
+    position still empty (None). The position of a connector that has no
+    partner in the string (chiral_unpaired_ranks of the template) is in the
+    list and stays empty: it holds a hydrogen. A tetrahedral atom with three
+    positions holds a hydrogen or lone pair at a fourth one, which is filled
+    with the implicit marker: right after the preceding atom, where a
+    bracket H or lone pair is read. An atom with two positions that binds
+    one hydrogen (the phosphorus of a secondary phosphine, C[P@H]C) holds
+    the hydrogen there and a lone pair at the fourth position, which is
+    left out of the list: three listed neighbors are read with the lone
+    pair last. Association bonds are not neighbors.
+    """
+    unpaired = set(generative_graph.nodes[node].get(_CHIRAL_UNPAIRED_RANKS_NAME, ()))
+    positions = set()
+    for own, edges in ((0, generative_graph.out_edges(node, data=True)), (1, generative_graph.in_edges(node, data=True))):
+        for _u, _v, data in edges:
+            if data.get(_BOND_TYPE_NAME, 1) != 0:
+                positions.add(data.get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[own])
+    order = sorted(positions | unpaired)
+    neighbors = [None] * len(order)
+    index = {rank: place for place, rank in enumerate(order)}
+    if len(order) == 3 or _holds_hydrogen_and_lone_pair(generative_graph, node):
+        place = 1 if order[0] == 0 else 0
+        neighbors.insert(place, _IMPLICIT_NEIGHBOR)
+        index = {rank: at + (at >= place) for rank, at in index.items()}
+    return {rank: index[rank] for rank in sorted(positions)}, neighbors
+
+
+def _check_chiral_positions(generative_graph):
+    """
+    Refuse a chiral atom whose neighbor order cannot be read.
+
+    Every chiral atom carries chiral_unpaired_ranks, the written positions of its connectors without a partner (an
+    empty list when it has none). A graph written before that attribute existed kept those positions nowhere, and kept
+    the position of a split-atom connector on the junction bonds of its placeholder. Such a graph is refused and has
+    to be rebuilt from its G2RINS string. So is a graph in which a placeholder of a chiral atom carries a position on a
+    junction bond: that position stands on the bond between the atom and the placeholder only.
+
+    Also refused: two static neighbors at the same written position, connector placeholders included (a graph made
+    without positions, or two connectors written at one position: each placeholder is a bonding site of its own and
+    a chiral atom takes one neighbor per position), and a chirality class that does not fit the number of written
+    neighbors of the atom.
+    """
+    for node, node_data in generative_graph.nodes(data=True):
+        if not node_data.get(_CHIRAL_NAME, 0):
+            continue
+        if node_data[_CHIRAL_NAME] not in (1, 2):
+            raise IncompatibleGenerativeGraphSchema(_CHIRAL_NAME, "nodes", node_id=node, reason="invalid", detail="Polymer generation supports tetrahedral chirality codes 1 and 2.")
+        if _CHIRAL_UNPAIRED_RANKS_NAME not in node_data:
+            raise IncompatibleGenerativeGraphSchema(_CHIRAL_UNPAIRED_RANKS_NAME, "chiral nodes", node_id=node)
+        at_position = {}
+        positions = set(node_data.get(_CHIRAL_UNPAIRED_RANKS_NAME, ()))
+        for own, edges in ((0, generative_graph.out_edges(node, data=True)), (1, generative_graph.in_edges(node, data=True))):
+            for u, v, data in edges:
+                if data.get(_BOND_TYPE_NAME, 1) == 0:
+                    continue
+                positions.add(data.get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[own])
+                if data.get(_STATIC_NAME):
+                    at_position.setdefault(data.get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[own], set()).add(v if own == 0 else u)
+        for placeholder in (neighbor for neighbors in at_position.values() for neighbor in neighbors if _is_connector_placeholder(generative_graph.nodes[neighbor])):
+            on_junctions = set()
+            for own, edges in ((0, generative_graph.out_edges(placeholder, data=True)), (1, generative_graph.in_edges(placeholder, data=True))):
+                on_junctions |= {data.get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[own] for _u, _v, data in edges if not data.get(_STATIC_NAME)}
+            if on_junctions - {0}:
+                detail = f"The connector of placeholder {placeholder!r} on the chiral atom {node!r} carries the written positions {sorted(on_junctions - {0})} on its junction bonds. A position stands on the bond between the atom and its placeholder only: rebuild the graph from its G2RINS string."
+                raise IncompatibleGenerativeGraphSchema(_CHIRAL_NEIGHBOR_RANK_NAME, "edges", reason="invalid", detail=detail)
+        for position, neighbors in at_position.items():
+            if len(neighbors) >= 2:
+                detail = (
+                    f"The neighbors {sorted(map(repr, neighbors))} of the chiral atom {node!r} stand at the same written position {position}. "
+                    "A chiral atom takes one neighbor at each position: give every neighbor its own position, or rebuild the graph from its G2RINS string "
+                    "(one site that bonds to several kinds of partner is a single connector that lists the symbols, [<,<1])."
+                )
+                raise IncompatibleGenerativeGraphSchema(_CHIRAL_NEIGHBOR_RANK_NAME, "edges", reason="invalid", detail=detail)
+        if len(positions) not in (3, 4) and not _holds_hydrogen_and_lone_pair(generative_graph, node):
+            detail = (
+                f"Tetrahedral chirality does not fit the {len(positions)} written neighbors of the atom. A chiral atom has three or four written neighbors, "
+                "or two when it binds one hydrogen and holds a lone pair (C[P@H]C)."
+            )
+            raise IncompatibleGenerativeGraphSchema(_CHIRAL_NAME, "nodes", node_id=node, reason="invalid", detail=detail)
+
+
 def _unit_subgraphs(generative_graph, unit_nodes):
     """
     Detached static subgraph per unit: the unit's nodes with their static
@@ -1046,16 +1181,19 @@ def _sample_chain_batch(atom_graph, chain_jobs, molecule_format, collect_info, m
 class _PartialAtomGraph:
     # Ordered, so copied chain attributes keep one key order across processes.
     _ATOM_ATTRS = ("atomic_num", _CONNECTOR_PLACEHOLDER_NAME, _AROMATIC_NAME, "charge", "num_explicit_h", _CHIRAL_NAME, _ISOTOPE_NAME)
-    _BOND_ATTRS = (_BOND_TYPE_NAME, _AROMATIC_NAME, _CIS_TRANS_MARK_NAME, _CHIRAL_NEIGHBOR_RANK_NAME)
+    _BOND_ATTRS = (_BOND_TYPE_NAME, _AROMATIC_NAME, _CIS_TRANS_MARK_NAME)
     # Defaults for optional node/edge attributes so a generative_graph built before an attribute
     # existed still yields an EnsembleCreator (required attributes stay strict).
     _ATOM_ATTR_DEFAULTS = {"num_explicit_h": -1, _CONNECTOR_PLACEHOLDER_NAME: False, _CHIRAL_NAME: 0, _ISOTOPE_NAME: 0}
     _BOND_ATTR_DEFAULTS = {_CIS_TRANS_MARK_NAME: 0, _CHIRAL_NEIGHBOR_RANK_NAME: [0, 0], _CIS_TRANS_FLIP_NAME: 0}
     # A bond that joins two units also carries the generation-only flip bit, consumed by merge and never stored on the molecule.
-    _JUNCTION_ATTRS = _BOND_ATTRS + (_CIS_TRANS_FLIP_NAME,)
+    # The junction's written positions are consumed by merge(): they fill the neighbor lists and never reach a bond.
+    _JUNCTION_ATTRS = _BOND_ATTRS + (_CIS_TRANS_FLIP_NAME, _CHIRAL_NEIGHBOR_RANK_NAME)
 
     def __init__(self, generative_graph, static_graph, source_node, stochastic_tracker, sto_atom_id, rng, collect_info=True):
         self._atom_id = 0
+        # Number of static pieces (units) placed so far. The first piece is 0; merge() numbers the rest.
+        self._next_unit_index = 1
         self.generative_graph = generative_graph
         self.static_graph = static_graph
         self.stochastic_tracker = stochastic_tracker
@@ -1098,6 +1236,34 @@ class _PartialAtomGraph:
         # relabel other idx
         remapping_dict = {idx: idx + self._atom_id for idx in other.atom_graph.nodes}
         other_graph = nx.relabel_nodes(other.atom_graph, remapping_dict, copy=True)
+        # Stereo references name atoms, so they follow the relabeling.
+        for _node, data in other_graph.nodes(data=True):
+            if _CHIRAL_NEIGHBORS_NAME in data:
+                data[_CHIRAL_NEIGHBORS_NAME] = [remapping_dict.get(neighbor, neighbor) for neighbor in data[_CHIRAL_NEIGHBORS_NAME]]
+        for _u, _v, data in other_graph.edges(data=True):
+            if _CIS_TRANS_FROM_NAME in data:
+                data[_CIS_TRANS_FROM_NAME] = remapping_dict[data[_CIS_TRANS_FROM_NAME]]
+        # The incoming pieces take the next unit numbers, as their atoms take the next ids.
+        for _node, data in other_graph.nodes(data=True):
+            data[_UNIT_INDEX_NAME] += self._next_unit_index
+            if marks_inverted and data.get(_CONNECTOR_MARK_NAME):
+                data[_CONNECTOR_MARK_NAME] = 3 - data[_CONNECTOR_MARK_NAME]
+        self._next_unit_index += other._next_unit_index
+        # The junction takes one written position at each end and its mark is read from the source atom. A placeholder
+        # already holds the position of its connector at its atom; it only records which atom the connector reached.
+        self_rank, other_rank = bond_attr.pop(_CHIRAL_NEIGHBOR_RANK_NAME, (0, 0))
+        self_atom = self._atom_behind(self.atom_graph, self_idx)
+        other_atom = self._atom_behind(other_graph, other_idx + self._atom_id)
+        if bond_attr.get(_CIS_TRANS_MARK_NAME):
+            bond_attr[_CIS_TRANS_FROM_NAME] = self_atom
+        for graph, end, rank, partner in ((self.atom_graph, self_idx, self_rank, other_atom), (other_graph, other_idx + self._atom_id, other_rank, self_atom)):
+            data = graph.nodes[end]
+            if _is_connector_placeholder(data):
+                data[_REALIZED_PARTNER_NAME] = partner
+            elif _CHIRAL_NEIGHBORS_NAME in data:
+                neighbors = list(data[_CHIRAL_NEIGHBORS_NAME])
+                neighbors[data[_CHIRAL_SLOT_NAME][rank]] = partner
+                data[_CHIRAL_NEIGHBORS_NAME] = neighbors
         if marks_inverted:
             for _u, _v, d in other_graph.edges(data=True):
                 if d.get(_CIS_TRANS_MARK_NAME):
@@ -1129,6 +1295,16 @@ class _PartialAtomGraph:
                 self._open_half_bond_map[stochastic_id] += other_open_half_bond_map[stochastic_id]
             except KeyError:
                 self._open_half_bond_map[stochastic_id] = other_open_half_bond_map[stochastic_id]
+
+    @staticmethod
+    def _atom_behind(graph, node):
+        """The atom a bond end stands for: the node itself, or the atom of a placeholder whose connector is still free."""
+        if not _is_connector_placeholder(graph.nodes[node]):
+            return node
+        neighbors = list(graph.neighbors(node))
+        if len(neighbors) != 1:
+            raise RuntimeError(f"A free connector placeholder must hang on exactly one atom, found {len(neighbors)} neighbors. Please report this bug.")
+        return neighbors[0]
 
     def get_open_half_bonds(self, sto_atom_id: int | tuple[int] | None, prefer_parent: bool = False) -> list[_HalfAtomBond]:
 
@@ -1236,10 +1412,16 @@ class _PartialAtomGraph:
     def add_static_sub_graph(self, source, sto_atom_id, rng):
         atom_key_to_gen_key = {}
         gen_key_to_atom_key = {}
+        # The atom's place in its unit comes from the template node itself: origin_idx is the string form of the node
+        # key, and two keys can share one (the integer 1 and the string "1").
+        unit_atom = _unit_atom_of_node(self.generative_graph)
 
         def add_node(node_idx):
-            data = self.gen_node_attr_to_atom_attr(self.generative_graph.nodes[node_idx])
-            self.atom_graph.add_node(self._atom_id, **(data | {"origin_idx": str(node_idx)}))
+            template_atom = self.generative_graph.nodes[node_idx]
+            data = self.gen_node_attr_to_atom_attr(template_atom)
+            if self.collect_info and _CONNECTOR_MARK_NAME in template_atom:
+                data[_CONNECTOR_MARK_NAME] = template_atom[_CONNECTOR_MARK_NAME]
+            self.atom_graph.add_node(self._atom_id, **(data | {"origin_idx": str(node_idx), _UNIT_INDEX_NAME: 0, _UNIT_ATOM_NAME: unit_atom[node_idx]}))
             atom_key_to_gen_key[self._atom_id] = node_idx
             gen_key_to_atom_key[node_idx] = self._atom_id
             half_bond = _HalfAtomBond(
@@ -1292,14 +1474,30 @@ class _PartialAtomGraph:
             u_atom_idx = gen_key_to_atom_key[u]
             v_atom_idx = gen_key_to_atom_key[v]
             bond_attr = self.gen_edge_attr_to_bond_attr(self.static_graph.get_edge_data(u, v, k), self._BOND_ATTRS)
-            # The undirected atom graph yields edges from the lower to the higher atom id; directional bond attributes are read that way.
+            # Both directions of a static bond are in the template; keep the one from the lower to the higher atom id.
             if u_atom_idx > v_atom_idx:
                 u_atom_idx, v_atom_idx, bond_attr = v_atom_idx, u_atom_idx, _reverse_edge_data(bond_attr)
+            # A cis/trans mark names the atom it is read from, so it does not depend on how a graph lists the bond.
+            if bond_attr.get(_CIS_TRANS_MARK_NAME):
+                bond_attr[_CIS_TRANS_FROM_NAME] = u_atom_idx
 
             edges_data_map.setdefault((u_atom_idx, v_atom_idx), bond_attr)
 
         for u_atom_idx, v_atom_idx in edges_data_map:
             self.atom_graph.add_edge(u_atom_idx, v_atom_idx, **edges_data_map[(u_atom_idx, v_atom_idx)])
+
+        # Neighbors of every chiral atom of the unit in writing order: its static neighbors (placeholders included) now,
+        # the atoms its junctions reach when they are made. A position no bond takes stays None.
+        for gen_idx, atom_idx in gen_key_to_atom_key.items():
+            if not self.generative_graph.nodes[gen_idx].get(_CHIRAL_NAME, 0):
+                continue
+            slot, neighbors = _chiral_neighbor_slots(self.generative_graph, gen_idx)
+            for own, edges in ((0, self.generative_graph.out_edges(gen_idx, data=True)), (1, self.generative_graph.in_edges(gen_idx, data=True))):
+                for u, v, data in edges:
+                    if data[_STATIC_NAME] and data.get(_BOND_TYPE_NAME, 1) != 0:
+                        neighbors[slot[data.get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[own]]] = gen_key_to_atom_key[v if own == 0 else u]
+            self.atom_graph.nodes[atom_idx][_CHIRAL_NEIGHBORS_NAME] = neighbors
+            self.atom_graph.nodes[atom_idx][_CHIRAL_SLOT_NAME] = slot
 
     def gen_node_attr_to_atom_attr(self, attr: dict[str, bool | float | int], keys_to_copy: None | Iterable[str] = None) -> dict[str, bool | float | int]:
         if keys_to_copy is None:
@@ -2365,9 +2563,13 @@ class _PartialAtomGraph:
         current_atom_graph = self.atom_graph
         new_nodes = [node for node in current_atom_graph.nodes() if node >= pre_merge_watermark]
         # Copy only the new unit (deepcopy of the whole molecule made generation
-        # quadratic in chain length); the extra .copy() detaches the subgraph
-        # view before deepcopy so the template graph is not dragged along.
-        added_atom_graph = deepcopy(current_atom_graph.subgraph(new_nodes).copy())
+        # quadratic in chain length). The copy lists its nodes in ascending id
+        # order, as the molecule does; a subgraph view lists a small node set
+        # in set order, which varies with the ids.
+        members = set(new_nodes)
+        added_atom_graph = current_atom_graph.__class__(**deepcopy(current_atom_graph.graph))
+        added_atom_graph.add_nodes_from((node, deepcopy(current_atom_graph.nodes[node])) for node in new_nodes)
+        added_atom_graph.add_edges_from((u, v, deepcopy(data)) for u, v, data in current_atom_graph.edges(new_nodes, data=True) if u in members and v in members)
         # A merge fires exactly one half-bond, so at most one edge crosses the
         # watermark; if that invariant ever breaks, this keeps only the last.
         edge_to_add = None
@@ -2417,6 +2619,14 @@ class _PartialAtomGraph:
         }
         stub = "C" + str(self.current_connection)
         stub_edge = deepcopy(self.atom_graph.edges[anchor, far_side])
+        # The stub stands for the far atom in the stereo references of the fragment.
+        anchor_atom = anchor if not _is_connector_placeholder(self.atom_graph.nodes[anchor]) else next(n for n in self.atom_graph.neighbors(anchor) if n != far_side)
+        far_atom = far_side if not _is_connector_placeholder(source_data) else next(n for n in self.atom_graph.neighbors(far_side) if n != anchor)
+        if stub_edge.get(_CIS_TRANS_FROM_NAME, anchor_atom) != anchor_atom:
+            stub_edge[_CIS_TRANS_FROM_NAME] = stub
+        if anchor == anchor_atom and _CHIRAL_NEIGHBORS_NAME in unit.nodes[anchor]:
+            live = self.atom_graph.nodes[anchor][_CHIRAL_NEIGHBORS_NAME]
+            unit.nodes[anchor][_CHIRAL_NEIGHBORS_NAME] = [stub if neighbor == far_atom else kept for neighbor, kept in zip(live, unit.nodes[anchor][_CHIRAL_NEIGHBORS_NAME], strict=True)]
         stub_edge[_AROMATIC_NAME] = False
         unit.add_node(stub, **stub_data)
         unit.add_edge(anchor, stub, **stub_edge)
@@ -2542,6 +2752,8 @@ class EnsembleCreator:
             # Sampling decides forced fires by the transition role; a graph written before the
             # field existed, or one that contradicts its own weights and stamps, is refused.
             _check_transition_role((u, v), edge_data)
+
+        _check_chiral_positions(self._generative_graph)
 
         self._static_graph = self._create_static_graph(self.generative_graph)
         # A placeholder is one half of a split atom. Its sole static neighbor
@@ -3841,6 +4053,17 @@ class EnsembleCreator:
                 for ep2 in endpoints[i + 1 :]:
                     partial_atom_graph.atom_graph.add_edge(ep1, ep2, **attr)
 
+        # The name of every node placed, taken while the placeholders are still there.
+        name_of = {node: (data[_UNIT_INDEX_NAME], data[_UNIT_ATOM_NAME]) for node, data in partial_atom_graph.atom_graph.nodes(data=True)}
+
+        # In a neighbor list a placeholder gives way to the atom its connector reached, or to an open position.
+        phantom_partner = {node: partial_atom_graph.atom_graph.nodes[node].get(_REALIZED_PARTNER_NAME) for node in phantom_nodes}
+        for _node, data in partial_atom_graph.atom_graph.nodes(data=True):
+            data.pop(_CONNECTOR_MARK_NAME, None)
+            if _CHIRAL_NEIGHBORS_NAME in data:
+                data[_CHIRAL_NEIGHBORS_NAME] = [phantom_partner.get(neighbor, neighbor) for neighbor in data[_CHIRAL_NEIGHBORS_NAME]]
+                del data[_CHIRAL_SLOT_NAME]
+
         # Remove all zero nodes
         partial_atom_graph.atom_graph.remove_nodes_from(phantom_nodes)
 
@@ -3880,6 +4103,30 @@ class EnsembleCreator:
             labels = derive_unit_labels(self._generative_graph)
             origin_bond_id = {str(node): bond_id for node, bond_id in labels.bond_id.items()}
             self._contract_sequence_phantoms(partial_atom_graph.sequence, origin_bond_id)
+
+        # The returned graphs name atoms by (unit_index, unit_atom), two attributes that travel with the node, so a
+        # caller may relabel the nodes. A sequence stub carries no unit_index: it is named by its connection index.
+        returned_graphs = [partial_atom_graph.atom_graph, *partial_atom_graph.units, *(unit for sequence in partial_atom_graph.sequence for unit in sequence)]
+        for returned_graph in returned_graphs:
+            stub_name = {node: (_CONNECTION_NAME, data["connection"]) for node, data in returned_graph.nodes(data=True) if _UNIT_INDEX_NAME not in data and "connection" in data}
+            for _node, data in returned_graph.nodes(data=True):
+                if _CHIRAL_NEIGHBORS_NAME in data:
+                    data[_CHIRAL_NEIGHBORS_NAME] = [name_of.get(neighbor, stub_name.get(neighbor, neighbor)) for neighbor in data[_CHIRAL_NEIGHBORS_NAME]]
+            for _u, _v, data in returned_graph.edges(data=True):
+                if _CIS_TRANS_FROM_NAME in data:
+                    named = data[_CIS_TRANS_FROM_NAME]
+                    data[_CIS_TRANS_FROM_NAME] = name_of.get(named, stub_name.get(named, named))
+
+        # The stereo bookkeeping stays in the sampler, as on the chain: a returned fragment names its neighbors and
+        # nothing else. A unit copy keeps chiral_slot, from which its unit P-SMILES reads the place of a new star.
+        for unit in (unit for sequence in partial_atom_graph.sequence for unit in sequence):
+            for _node, data in unit.nodes(data=True):
+                data.pop(_CONNECTOR_MARK_NAME, None)
+                data.pop(_CHIRAL_SLOT_NAME, None)
+                data.pop(_REALIZED_PARTNER_NAME, None)
+        for unit in partial_atom_graph.units:
+            for _node, data in unit.nodes(data=True):
+                data.pop(_REALIZED_PARTNER_NAME, None)
 
         # Only report an unavailable explicit undershoot when it survives all
         # descendant rounding and final hydrogen reconciliation. Nested
@@ -3955,6 +4202,12 @@ class EnsembleCreator:
                         if unit_graph.has_edge(real_anchor, connection_node):
                             raise RuntimeError("A sequence connection is already attached to its phantom's real anchor. Please report this bug.")
                         unit_graph.add_edge(real_anchor, connection_node, **edge_data)
+                    # A stub that hung on a single placeholder takes that placeholder's place among the anchor's neighbors.
+                    if _CHIRAL_NEIGHBORS_NAME in unit_graph.nodes[real_anchor] and len(connection_edges) == 1 and len(component) == 1:
+                        phantom = next(iter(component))
+                        unit_graph.nodes[real_anchor][_CHIRAL_NEIGHBORS_NAME] = [
+                            connection_edges[0][0] if neighbor == phantom else neighbor for neighbor in unit_graph.nodes[real_anchor][_CHIRAL_NEIGHBORS_NAME]
+                        ]
                     if connection_edges:
                         unit_graph.remove_nodes_from(component)
 
@@ -3965,30 +4218,39 @@ class EnsembleCreator:
         A split-atom phantom already is the connection star, while a real
         connection atom receives a new star. Bond ids deliberately remain on
         placeholder nodes in the generative graph and its JSON export. Internal
-        placeholders without a bond id cannot bond and are omitted. Each star
-        bond takes the neighbor rank of the inter-unit bond it stands in for, so
-        a chiral connection atom keeps its configuration (rank 0 when no map is given).
+        placeholders without a bond id cannot bond and are omitted. A phantom
+        already stands in its atom's neighbor list. A new star takes the place of
+        the inter-unit bond it stands in for, so a chiral connection atom keeps its
+        configuration (position 0 when no map is given).
         """
         origin_rank = origin_rank or {}
         star_graph = unit_graph.copy()
-        star_ranks = {}
         for node, data in unit_graph.nodes(data=True):
             bond_id = origin_bond_id.get(data["origin_idx"])
             if bond_id is not None:
+                # Use the converter's offset from connection indices to maps.
                 if _is_connector_placeholder(data):
+                    star_graph.nodes[node]["connection"] = bond_id - _ATOM_MAP_OFFSET
                     star_node = node
+                    (anchor,) = unit_graph.neighbors(node)
                 else:
+                    anchor = node
                     star_node = ("star", node)
-                    star_graph.add_node(star_node, **{"atomic_num": 0, _AROMATIC_NAME: False, "charge": 0})
+                    star_graph.add_node(star_node, **{"atomic_num": 0, _AROMATIC_NAME: False, "charge": 0, "connection": bond_id - _ATOM_MAP_OFFSET})
                     star_graph.add_edge(node, star_node, **{_BOND_TYPE_NAME: 1, _AROMATIC_NAME: False})
-                star_graph.nodes[star_node]["connection"] = bond_id - _ATOM_MAP_OFFSET
-                star_ranks[star_node] = origin_rank.get(data["origin_idx"], 0)
+                    index = data.get(_CHIRAL_SLOT_NAME, {}).get(origin_rank.get(data["origin_idx"], 0))
+                    if index is not None:
+                        # The star is named by its connection index, like a sequence stub, so the graph can be relabeled.
+                        neighbors = list(data[_CHIRAL_NEIGHBORS_NAME])
+                        neighbors[index] = (_CONNECTION_NAME, bond_id - _ATOM_MAP_OFFSET)
+                        star_graph.nodes[node][_CHIRAL_NEIGHBORS_NAME] = neighbors
+                if data.get(_CONNECTOR_MARK_NAME):
+                    anchor_data = unit_graph.nodes[anchor]
+                    star_bond = star_graph.edges[anchor, star_node]
+                    star_bond[_CIS_TRANS_MARK_NAME] = data[_CONNECTOR_MARK_NAME]
+                    star_bond[_CIS_TRANS_FROM_NAME] = (anchor_data[_UNIT_INDEX_NAME], anchor_data[_UNIT_ATOM_NAME])
             elif _is_connector_placeholder(data):
                 star_graph.remove_node(node)
-        # RDKit reads ranks in edges() order. The connector's rank belongs to the atom opposite the star.
-        for u, v, edge in star_graph.edges(data=True):
-            if u in star_ranks or v in star_ranks:
-                edge[_CHIRAL_NEIGHBOR_RANK_NAME] = [star_ranks.get(v, 0), star_ranks.get(u, 0)]
         return star_graph
 
     @staticmethod
@@ -4052,11 +4314,20 @@ class EnsembleCreator:
         data (``nx.node_link_graph(data, edges="edges")`` restores it,
         multigraph keys included); node-link chains whose nodes carry the
         atom attributes ``atomic_num``, ``is_connector_placeholder``,
-        ``aromatic``, ``charge``, ``num_explicit_h`` and ``origin_idx`` (the
-        template's own key of the node the atom came from, whereas the
-        in-memory chain graphs carry it as the sampler's string form) and
-        whose bonds carry ``bond_type`` and ``aromatic``, without the
-        sampler's in-memory bookkeeping;
+        ``aromatic``, ``charge``, ``num_explicit_h``, ``chiral``,
+        ``isotope``, ``origin_idx`` (the template's own key of the node the
+        atom came from, whereas the in-memory chain graphs carry it as the
+        sampler's string form), ``unit_index`` and ``unit_atom`` (the unit the
+        atom was placed with and its position in that unit; the pair is the
+        name of the atom) and ``chiral_neighbors`` (for a chiral atom its
+        neighbors in writing order: the name of an atom as a two-element list,
+        null for a position no bond took, ``"implicit"`` for a bracket hydrogen
+        or lone pair; null for every other atom; see
+        :func:`mol_graph_to_rdkit_mol`), and whose
+        bonds carry ``bond_type``, ``aromatic``, ``cis_trans_mark`` and
+        ``cis_trans_from`` (the name of the atom the mark is read from, null
+        on a bond without a mark), without the sampler's in-memory
+        bookkeeping;
         ``bonds`` with ``nodes`` holding the graph section's ``id`` values,
         whatever type the template used;
         ``mol_weights`` and ``distributions`` keyed by the stochastic id as a
@@ -4315,10 +4586,24 @@ class EnsembleCreator:
                     # template provenance as the template's own node key (the
                     # sampler tracks it as a string); bookkeeping stays in memory.
                     data = nx.node_link_data(molecule, edges="edges")
+
+                    # The file writes unit_index and unit_atom on every atom, and a name as the list [unit_index, unit_atom].
+                    def _file_name(name):
+                        return list(name) if isinstance(name, tuple) else name
+
                     data["nodes"] = [
-                        {key: origin_node[node[key]] if key == "origin_idx" else node[key] for key in ("id", *_PartialAtomGraph._ATOM_ATTRS, "origin_idx") if key in node} for node in data["nodes"]
+                        {
+                            key: origin_node[node[key]] if key == "origin_idx" else node[key]
+                            for key in ("id", *_PartialAtomGraph._ATOM_ATTRS, "origin_idx", _UNIT_INDEX_NAME, _UNIT_ATOM_NAME)
+                            if key in node
+                        }
+                        | {_CHIRAL_NEIGHBORS_NAME: None if node.get(_CHIRAL_NEIGHBORS_NAME) is None else [_file_name(name) for name in node[_CHIRAL_NEIGHBORS_NAME]]}
+                        for node in data["nodes"]
                     ]
-                    data["edges"] = [{key: edge[key] for key in ("source", "target", *_PartialAtomGraph._BOND_ATTRS) if key in edge} for edge in data["edges"]]
+                    data["edges"] = [
+                        {key: edge[key] for key in ("source", "target", *_PartialAtomGraph._BOND_ATTRS) if key in edge} | {_CIS_TRANS_FROM_NAME: _file_name(edge.get(_CIS_TRANS_FROM_NAME))}
+                        for edge in data["edges"]
+                    ]
                     return data
 
                 def _sequence_unit_smiles(unit):

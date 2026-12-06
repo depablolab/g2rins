@@ -131,6 +131,28 @@ def test_unit_psmiles_uses_incoming_connector_ranks_on_terminator():
     assert result.units["T0"]["psmiles"] == "F[C@@H]([*:1])[*:2]"
 
 
+@pytest.mark.parametrize(
+    ("repeat", "expected"),
+    [
+        (r"[<]/C=C\[>]", r"[*:1]/C=C\[*:2]"),
+        (r"[<]/C=C/[>]", r"[*:1]/C=C/[*:2]"),
+        (r"[<]C/C=C\[>]", r"[*:1]C/C=C\[*:2]"),
+        (r"[<]C=C/[>]", "[*:1]C=C[*:2]"),
+    ],
+)
+@pytest.mark.parametrize("ends", ["C/[>]; [<]/C", "C/[<]; [>]/C"], ids=["forward", "reverse"])
+def test_unit_psmiles_retains_only_the_directions_written_on_its_sites(repeat, expected, ends):
+    # The end groups mark both junctions. Only the repeat's own marks
+    # describe its isolated geometry, including when it is placed reversed.
+    result = _create_one(f"{{[] {repeat}; {ends} []}}|uniform(260,275)|")
+    assert _canonical(result.units["R0"]["psmiles"]) == _canonical(expected)
+
+
+def test_marked_connector_on_a_split_alkene_carbon_keeps_its_own_star():
+    result = _create_one(r"{[] [<]/C=C(/[>])[>1]; CCC[>]; [<]C, [<1]Cl []}|uniform(260,275)|")
+    assert _canonical(result.units["R0"]["psmiles"]) == _canonical("[*:1]/C=C(/[*:2])[*:3]")
+
+
 @pytest.mark.parametrize("text", [PEI, PARTNERLESS_REPEAT], ids=["active-sites", "inactive-site"])
 def test_unit_star_renderer_does_not_mutate_sampled_snapshot(text):
     creator = _make_creator(text)
@@ -485,3 +507,34 @@ def test_interior_sequence_fragments_keep_their_connection_sites(text, expected,
     fragments = {unit for group in result.sequences[0] for unit in group}
     assert expected in fragments
     assert collapsed not in fragments
+
+
+# Poly(methylphenylsilane), n-butyl and proton ends: the silicon is a stereocentre and carries both connectors.
+PMPS = "{[] [<][Si@](C)(c1ccccc1)[>]; [<]CCCC; [>][H] []}|uniform(410,430)|"
+
+
+def test_unit_record_of_a_stereocentre_with_two_connectors():
+    unit = _create_one(PMPS).units["R0"]
+    # [>] is bond 1 and [<] bond 2: the written unit with its stars in place of the connectors.
+    assert unit["psmiles"] == _canonical("[*:2][Si@](C)(c1ccccc1)[*:1]")
+    subgraph = unit["subgraph"]
+    silicon = next(node for node, data in subgraph.nodes(data=True) if data["chiral"])
+    assert sorted(data["chiral_neighbor_rank"][0] for _u, _v, data in subgraph.out_edges(silicon, data=True)) == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    ("end_group", "written"),
+    [("[<][C@H](O)c1ccccc1", "[*:1][C@H](O)c1ccccc1"), ("O[C@H](c1ccccc1)[<]", "O[C@H](c1ccccc1)[*:1]")],
+    ids=["connector-first", "connector-last"],
+)
+@pytest.mark.parametrize("n_units", range(1, 9))
+def test_end_group_psmiles_does_not_depend_on_chain_length(end_group, written, n_units):
+    """Isotactic polystyrene with a chiral carbinol end group.
+
+    The atom ids of the end group grow with the chain. While stereo was read from the order in which a unit copy
+    listed its nodes, the copy listed them in set order and the end group came out inverted at 3 and 7 styrene
+    units. Stereo is read by atom name now, so that order no longer matters.
+    """
+    target = int(57.11 + 107.13 + n_units * 104.15) - 10
+    result = _create_one(f"{{[] [<]C[C@H](c1ccccc1)[>]; [>]CCCC; {end_group} []}}|uniform({target},{target + 20})|")
+    assert result.units["T0"]["psmiles"] == _canonical(written)
