@@ -13,7 +13,7 @@ import pytest
 from rdkit import Chem
 
 import g2rins
-from g2rins.ensemble_creator import EnsembleCreator
+from g2rins.ensemble_creator import EnsembleCreator, _connection_bond_orders
 from g2rins.exception import InvalidUnitPSmiles, NoValidGenerationSource
 from g2rins.nx_rdkit_mol import mol_graph_to_rdkit_mol
 
@@ -26,6 +26,22 @@ PARTNERLESS_CASES = [
     pytest.param(PARTNERLESS_INITIATOR, "I0", "N([*:1])[*:2]", id="B1-split-initiator"),
     pytest.param(PARTNERLESS_REPEAT, "R0", "C(C[*:1])N[*:2]", id="B5-split-repeat"),
     pytest.param(PARTNERLESS_SINGLE_SITE, "R0", "C(C[*:1])O[*:2]", id="B4-single-site-control"),
+]
+POLYENE = "{[] [<]=CC=[>]; C=[>]; [<]=C []}|gauss(300, 30)|"
+POLYYNE = "{[] [<]#CC#[>]; C#[>]; [<]#C []}|gauss(300, 30)|"
+# The methyl-capped [>2] and the double-bonded =[>1] split their carbon.
+BRANCHED_POLYENE = "{[] [<1]=CC([>2])=[>1]; C=[>1]; [<1]=C, [<2]C []}|gauss(400, 40)|"
+POLYPHENYLENE = "{[] [<]c1ccc([>])cc1; [H][>]; [<][H] []}|gauss(600, 60)|"
+# The undecorated [<] meets the hydrogen initiator with a single bond and the
+# preceding unit's =[>] with a double bond.
+MIXED_JUNCTION_ORDERS = "{[] [<]CC=[>]; [H][>]; [<]=C []}|gauss(300, 30)|"
+JUNCTION_ORDER_CASES = [
+    pytest.param(POLYENE, {"I0": "C=[*:1]", "R0": "[*:1]=CC=[*:2]", "T0": "[*:1]=C"}, id="double"),
+    pytest.param(POLYYNE, {"I0": "C#[*:1]", "R0": "[*:1]#CC#[*:2]", "T0": "[*:1]#C"}, id="triple"),
+    pytest.param(BRANCHED_POLYENE, {"I0": "C=[*:1]", "R0": "[*:1]=CC([*:2])=[*:3]", "T0": "[*:1]=C", "T1": "[*:1]C"}, id="double-on-split-atom"),
+    # A star is a non-ring dummy: a ring-to-ring junction bonds it singly.
+    pytest.param(POLYPHENYLENE, {"I0": "[H][*:1]", "R0": "[*:1]c1ccc([*:2])cc1", "T0": "[*:1][H]"}, id="aromatic"),
+    pytest.param("{[] [<]c1=cc=cc=c1[>]; [H][>]; [<][H] []}|gauss(600, 60)|", {"I0": "[H][*:1]", "R0": "[*:1]c1ccccc1[*:2]", "T0": "[*:1][H]"}, id="phenylene-explicit-double-bonds"),
 ]
 
 # Keep every input, including ordinary units that can expose an over-strict
@@ -113,11 +129,52 @@ def test_hyperbranched_unit_psmiles_uses_placeholders_as_stars(text, reference, 
     _assert_public_unit_contract(creator, result)
 
 
-@pytest.mark.parametrize("text", [PEI, PARTNERLESS_REPEAT], ids=["active-sites", "inactive-site"])
+def _hydrogen_total(smiles):
+    return sum(atom.GetAtomicNum() == 1 for atom in Chem.AddHs(_parse_with_explicit_hydrogens(smiles)).GetAtoms())
+
+
+@pytest.mark.parametrize(("text", "references"), JUNCTION_ORDER_CASES)
+def test_unit_psmiles_stars_bond_at_the_junction_order(text, references):
+    creator = _make_creator(text)
+    result = creator.create_ensemble(5, output_format="smiles", ensemble_info=True, seed=0)
+    assert {unit_id: _canonical(info["psmiles"]) for unit_id, info in result.units.items()} == {unit_id: _canonical(reference) for unit_id, reference in references.items()}
+    _assert_public_unit_contract(creator, result)
+    # Every junction of these chains joins two units at its site's order, so
+    # the units' hydrogens, star bonds included, add up to the chains'.
+    assert sum(info["count"] * _hydrogen_total(info["psmiles"]) for info in result.units.values()) == sum(_hydrogen_total(chain) for chain in result.chains)
+
+
+def test_unit_psmiles_star_stays_single_where_junction_orders_differ():
+    creator = _make_creator(MIXED_JUNCTION_ORDERS)
+    result = creator.create_ensemble(5, output_format="smiles", ensemble_info=True, seed=0)
+    # No single order fits every chain at the undecorated [<], so it keeps the
+    # SMILES default while =[>] keeps its double bond.
+    assert _canonical(result.units["R0"]["psmiles"]) == _canonical("[*:1]CC=[*:2]")
+    _assert_public_unit_contract(creator, result)
+
+
+def test_unit_validator_rejects_stars_that_drop_the_junction_order(monkeypatch):
+    creator = _make_creator(POLYENE)
+    original = creator._unit_graph_with_stars
+
+    def single_bond_renderer(unit_graph, origin_bond_id, origin_bond_order):
+        return original(unit_graph, origin_bond_id, dict.fromkeys(origin_bond_order, 1))
+
+    monkeypatch.setattr(creator, "_unit_graph_with_stars", single_bond_renderer)
+    with pytest.raises(InvalidUnitPSmiles) as caught:
+        creator.create_ensemble(1, output_format="smiles", ensemble_info=True, seed=0)
+    error = caught.value
+    assert error.expected_maps == error.actual_maps and not error.invalid_dummy_degrees
+    assert error.expected_real_atom_count == error.actual_real_atom_count
+    assert error.expected_hydrogen_counts != error.actual_hydrogen_counts
+
+
+@pytest.mark.parametrize("text", [PEI, PARTNERLESS_REPEAT, BRANCHED_POLYENE], ids=["active-sites", "inactive-site", "double-bond-site"])
 def test_unit_star_renderer_does_not_mutate_sampled_snapshot(text):
     creator = _make_creator(text)
     labels = g2rins.derive_unit_labels(creator._generative_graph)
     origin_bond_id = {str(node): bond_id for node, bond_id in labels.bond_id.items()}
+    origin_bond_order = {str(node): order for node, order in _connection_bond_orders(creator._generative_graph).items()}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         units = creator.sample_mol_graph(rng=np.random.default_rng(0), molecule_info=True)[1]
@@ -125,7 +182,7 @@ def test_unit_star_renderer_does_not_mutate_sampled_snapshot(text):
     nodes_before = [(node, dict(data)) for node, data in repeat_unit.nodes(data=True)]
     edges_before = [(u, v, dict(data)) for u, v, data in repeat_unit.edges(data=True)]
 
-    star_graph = creator._unit_graph_with_stars(repeat_unit, origin_bond_id)
+    star_graph = creator._unit_graph_with_stars(repeat_unit, origin_bond_id, origin_bond_order)
 
     assert [(node, dict(data)) for node, data in repeat_unit.nodes(data=True)] == nodes_before
     assert [(u, v, dict(data)) for u, v, data in repeat_unit.edges(data=True)] == edges_before
@@ -213,48 +270,77 @@ def test_converted_sequence_units_have_degree_one_dummies(output_format):
     assert mapped_count > 0
 
 
-def test_unit_psmiles_validator_accepts_the_reference_structure():
-    mol = Chem.MolFromSmiles("[*:1]CCN([*:2])[*:3]")
-    EnsembleCreator._validate_unit_psmiles_mol("R0", mol, [1, 2, 3], 3)
+@pytest.mark.parametrize(
+    ("smiles", "expected_maps", "expected_hydrogen_counts"),
+    [
+        ("[*:1]CCN([*:2])[*:3]", [1, 2, 3], [(6, 2), (6, 2), (7, 0)]),
+        ("[*:1]=CC=[*:2]", [1, 2], [(6, 1), (6, 1)]),
+    ],
+)
+def test_unit_psmiles_validator_accepts_the_reference_structure(smiles, expected_maps, expected_hydrogen_counts):
+    mol = Chem.MolFromSmiles(smiles)
+    EnsembleCreator._validate_unit_psmiles_mol("R0", mol, expected_maps, len(expected_hydrogen_counts), expected_hydrogen_counts)
 
 
 @pytest.mark.parametrize("copy_method", ["pickle", "deepcopy"])
 def test_invalid_unit_psmiles_preserves_normalized_diagnostics(copy_method):
-    error = InvalidUnitPSmiles("R0", iter([1, 2]), iter([0, 1, 2]), iter([(3, 0, 2)]), np.int64(4), np.int64(3))
-    expected_args = ("R0", (1, 2), (0, 1, 2), ((3, 0, 2),), 4, 3)
+    error = InvalidUnitPSmiles("R0", iter([1, 2]), iter([0, 1, 2]), iter([(3, 0, 2)]), np.int64(4), np.int64(3), iter([[np.int64(6), np.int64(1)]]), iter([(6, 2)]))
+    expected_args = ("R0", (1, 2), (0, 1, 2), ((3, 0, 2),), 4, 3, ((6, 1),), ((6, 2),))
     assert error.args == expected_args
-    assert type(error.args[-2]) is int and type(error.args[-1]) is int
+    assert type(error.args[4]) is int and type(error.args[5]) is int
+    assert all(type(value) is int for pair in error.args[6] for value in pair)
     restored = pickle.loads(pickle.dumps(error)) if copy_method == "pickle" else copy.deepcopy(error)
     assert restored.args == expected_args
     assert vars(restored) == vars(error)
     assert str(restored) == str(error)
-    for field in ("unit_id", "expected_maps", "actual_maps", "invalid_dummy_degrees", "expected_real_atom_count", "actual_real_atom_count"):
+    for field in (
+        "unit_id",
+        "expected_maps",
+        "actual_maps",
+        "invalid_dummy_degrees",
+        "expected_real_atom_count",
+        "actual_real_atom_count",
+        "expected_hydrogen_counts",
+        "actual_hydrogen_counts",
+    ):
         assert f"{field}={getattr(error, field)!r}" in str(error)
 
 
 @pytest.mark.parametrize(
-    ("smiles", "expected_maps", "expected_real_atoms"),
+    ("smiles", "expected_maps", "expected_real_atoms", "expected_hydrogen_counts"),
     [
-        ("[*:1]CCN([*:2])[*:3].*", [1, 2, 3], 3),
-        ("[*:1]CCN([*:2])[*:2]", [1, 2, 3], 3),
-        ("C[*:1]C", [1], 2),
-        ("[*:1]CCN([*:2])[*:3]", [1, 2, 3], 4),
+        ("[*:1]CCN([*:2])[*:3].*", [1, 2, 3], 3, [(6, 2), (6, 2), (7, 0)]),
+        ("[*:1]CCN([*:2])[*:2]", [1, 2, 3], 3, [(6, 2), (6, 2), (7, 0)]),
+        ("C[*:1]C", [1], 2, [(6, 3), (6, 3)]),
+        ("[*:1]CCN([*:2])[*:3]", [1, 2, 3], 4, [(6, 2), (6, 2), (7, 0)]),
     ],
 )
-def test_unit_psmiles_validator_rejects_invalid_public_units(smiles, expected_maps, expected_real_atoms):
+def test_unit_psmiles_validator_rejects_invalid_public_units(smiles, expected_maps, expected_real_atoms, expected_hydrogen_counts):
     mol = Chem.MolFromSmiles(smiles)
     with pytest.raises(InvalidUnitPSmiles) as caught:
-        EnsembleCreator._validate_unit_psmiles_mol("R0", mol, expected_maps, expected_real_atoms)
+        EnsembleCreator._validate_unit_psmiles_mol("R0", mol, expected_maps, expected_real_atoms, expected_hydrogen_counts)
     assert caught.value.unit_id == "R0"
     assert caught.value.expected_maps == tuple(sorted(expected_maps))
+    assert caught.value.expected_hydrogen_counts == tuple(sorted(expected_hydrogen_counts))
+
+
+def test_unit_psmiles_validator_rejects_hydrogen_counts_that_differ_from_the_template():
+    # A double-bond junction rendered with single-bonded stars: maps, star
+    # degrees and the atom count all match the template.
+    mol = Chem.MolFromSmiles("C(C[*:2])[*:1]")
+    with pytest.raises(InvalidUnitPSmiles) as caught:
+        EnsembleCreator._validate_unit_psmiles_mol("R0", mol, [1, 2], 2, [(6, 1), (6, 1)])
+    assert caught.value.expected_hydrogen_counts == ((6, 1), (6, 1))
+    assert caught.value.actual_hydrogen_counts == ((6, 2), (6, 2))
+    assert caught.value.actual_maps == (1, 2) and caught.value.actual_real_atom_count == 2
 
 
 def test_json_export_stops_before_writing_invalid_unit_psmiles(tmp_path, monkeypatch):
     creator = _make_creator(PEI)
     original = creator._unit_graph_with_stars
 
-    def malformed_renderer(unit_graph, origin_bond_id):
-        star_graph = original(unit_graph, origin_bond_id)
+    def malformed_renderer(unit_graph, origin_bond_id, origin_bond_order):
+        star_graph = original(unit_graph, origin_bond_id, origin_bond_order)
         star_graph.add_node(("invalid-unmapped-star", len(star_graph)), atomic_num=0, aromatic=False, charge=0)
         return star_graph
 
@@ -358,7 +444,7 @@ def test_unit_renderer_drops_only_identified_inactive_placeholders():
     unit.add_node("inactive", atomic_num=0, origin_idx="inactive", is_connector_placeholder=True)
     unit.add_node("wildcard", atomic_num=0, origin_idx="wildcard", is_connector_placeholder=False)
     unit.add_edges_from([("real", "inactive"), ("real", "wildcard")])
-    rendered = EnsembleCreator._unit_graph_with_stars(unit, {})
+    rendered = EnsembleCreator._unit_graph_with_stars(unit, {}, {})
     assert set(rendered) == {"real", "wildcard"}
     assert rendered.has_edge("real", "wildcard")
     assert set(unit) == {"real", "inactive", "wildcard"}

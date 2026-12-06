@@ -65,6 +65,7 @@ from .generative_graph import (
     _verified_unit_texts,
     derive_unit_labels,
     generative_graph_json_data,
+    is_static_edge,
 )
 from .nx_rdkit_mol import (
     _ATOM_MAP_OFFSET,
@@ -786,7 +787,11 @@ class EnsembleData:
     no structural semantics are promised for such objects.
 
     Each unit's pSMILES has one mapped star ``[*:n]`` per template bond_id.
-    Internal split-atom placeholders with no bond_id are omitted.
+    Internal split-atom placeholders with no bond_id are omitted. A star bonds
+    at the order its site's junctions have in the chains, so ``[<]=CC=[>]``
+    renders as ``[*:1]=CC=[*:2]``, and never aromatically. Where a descriptor
+    written without a bond symbol meets partners of different orders, no one
+    order fits every chain and the star bonds singly.
 
     A sequence fragment marks its split sites, not every connection site. A
     split site whose connection the sampler recorded carries a mapped stub
@@ -882,6 +887,67 @@ def _copied_attributes(data, where):
         except Exception as error:
             raise TypeError(f"Template {where} attribute {key!r} cannot be deep-copied for the unit subgraph: {error}") from error
     return copied
+
+
+def _connection_bond_orders(generative_graph):
+    """
+    Junction bond order of every connection node (see
+    :func:`derive_unit_labels`): the order all of its non-static edges share.
+    A descriptor written with a bond symbol gives each of its edges that
+    order. One written without takes each partner's, so where those orders
+    differ no chain-wide order exists and the site keeps the SMILES default,
+    a single bond.
+    """
+    edge_orders = {}
+    for u, v, data in generative_graph.edges(data=True):
+        if not is_static_edge(data):
+            for node in (u, v):
+                edge_orders.setdefault(node, set()).add(data.get(_BOND_TYPE_NAME, 1))
+    return {node: next(iter(orders)) if len(orders) == 1 else 1 for node, orders in edge_orders.items()}
+
+
+def _unit_hydrogen_counts(generative_graph, unit_nodes, bond_orders):
+    """
+    Sorted ``(atomic_num, hydrogen count)`` pairs of each unit's real atoms,
+    counted from the template as a chain realizes them: the atom's static
+    bonds within the unit (each once, whichever directions the template
+    stores), the sampler's aromatic increment, and one bond per connection
+    site at its junction order in ``bond_orders``. A split atom's sites sit on
+    its placeholders; an inactive placeholder has no order and adds nothing.
+    """
+    node_data = generative_graph.nodes
+    hydrogen_counts = {}
+    for unit_id, nodes in unit_nodes.items():
+        valence = {node: 0 for node in nodes if not _is_connector_placeholder(node_data[node])}
+        aromatic_atoms = set()
+        bonded_pairs = set()
+        for u, v, data in generative_graph.edges(nodes, data=True):
+            pair = frozenset((u, v))
+            if u == v or u not in valence or v not in valence or pair in bonded_pairs or not is_static_edge(data):
+                continue
+            bonded_pairs.add(pair)
+            # RDKit gives the aromatic flag precedence over a written '='.
+            # Count the sigma bond here and the pi contribution below.
+            aromatic = data.get(_AROMATIC_NAME, False)
+            order = 1 if aromatic else data.get(_BOND_TYPE_NAME, 1)
+            for atom in pair:
+                valence[atom] += order
+            if aromatic:
+                aromatic_atoms.update(pair)
+        for atom in aromatic_atoms:
+            valence[atom] += 1
+        for node in nodes:
+            if node in bond_orders:
+                anchor = node if node in valence else next(iter(_static_neighbors(generative_graph, node)))
+                valence[anchor] += bond_orders[node]
+        hydrogen_counts[unit_id] = sorted(
+            (
+                node_data[atom]["atomic_num"],
+                _infer_hydrogen_count(node_data[atom]["atomic_num"], node_data[atom]["charge"], total_bond, node_data[atom].get("num_explicit_h", -1), node_data[atom].get(_AROMATIC_NAME, False)),
+            )
+            for atom, total_bond in valence.items()
+        )
+    return hydrogen_counts
 
 
 @contextmanager
@@ -3934,38 +4000,49 @@ class EnsembleCreator:
                         unit_graph.remove_nodes_from(component)
 
     @staticmethod
-    def _unit_graph_with_stars(unit_graph, origin_bond_id):
+    def _unit_graph_with_stars(unit_graph, origin_bond_id, origin_bond_order):
         """
         Copy of `unit_graph` with one mapped star for every template bond id.
         A split-atom phantom already is the connection star, while a real
-        connection atom receives a new star. Bond ids deliberately remain on
-        placeholder nodes in the generative graph and its JSON export. Internal
-        placeholders without a bond id cannot bond and are omitted.
+        connection atom receives a new star. Either star bonds at its site's
+        junction order in `origin_bond_order`, never aromatically: like a
+        sequence stub, a star is a non-ring dummy. Bond ids deliberately remain
+        on placeholder nodes in the generative graph and its JSON export.
+        Internal placeholders without a bond id cannot bond and are omitted.
         """
         star_graph = unit_graph.copy()
         for node, data in unit_graph.nodes(data=True):
             bond_id = origin_bond_id.get(data["origin_idx"])
             if bond_id is not None:
+                star_bond = {_BOND_TYPE_NAME: origin_bond_order[data["origin_idx"]], _AROMATIC_NAME: False}
                 # Use the converter's offset from connection indices to maps.
                 if _is_connector_placeholder(data):
                     star_graph.nodes[node]["connection"] = bond_id - _ATOM_MAP_OFFSET
+                    # Its static edge to the split atom stands for the junction.
+                    for anchor in unit_graph.neighbors(node):
+                        star_graph.edges[node, anchor].update(star_bond)
                 else:
                     star_node = ("star", node)
                     star_graph.add_node(star_node, **{"atomic_num": 0, _AROMATIC_NAME: False, "charge": 0, "connection": bond_id - _ATOM_MAP_OFFSET})
-                    star_graph.add_edge(node, star_node, **{_BOND_TYPE_NAME: 1, _AROMATIC_NAME: False})
+                    star_graph.add_edge(node, star_node, **star_bond)
             elif _is_connector_placeholder(data):
                 star_graph.remove_node(node)
         return star_graph
 
     @staticmethod
-    def _validate_unit_psmiles_mol(unit_id, star_mol, expected_maps, expected_real_atom_count):
-        """Check mapped-star IDs and degrees and the template's real-atom count."""
+    def _validate_unit_psmiles_mol(unit_id, star_mol, expected_maps, expected_real_atom_count, expected_hydrogen_counts):
+        """Check mapped-star IDs and degrees, the template's real-atom count and each real atom's element and hydrogen count."""
         dummy_atoms = [atom for atom in star_mol.GetAtoms() if atom.GetAtomicNum() == 0]
         actual_maps = sorted(atom.GetAtomMapNum() for atom in dummy_atoms)
         invalid_dummy_degrees = tuple((atom.GetIdx(), atom.GetAtomMapNum(), atom.GetDegree()) for atom in dummy_atoms if atom.GetDegree() != 1)
         actual_real_atom_count = sum(atom.GetAtomicNum() > 0 for atom in star_mol.GetAtoms())
+        # Hydrogen counts see star bond orders, which maps and atom counts do
+        # not: a star bonded below its junction order leaves its atom
+        # hydrogens that no chain has.
+        actual_hydrogen_counts = sorted((atom.GetAtomicNum(), atom.GetTotalNumHs()) for atom in star_mol.GetAtoms() if atom.GetAtomicNum() > 0)
         expected_maps = sorted(expected_maps)
-        if actual_maps != expected_maps or invalid_dummy_degrees or actual_real_atom_count != expected_real_atom_count:
+        expected_hydrogen_counts = sorted(tuple(pair) for pair in expected_hydrogen_counts)
+        if actual_maps != expected_maps or invalid_dummy_degrees or actual_real_atom_count != expected_real_atom_count or actual_hydrogen_counts != expected_hydrogen_counts:
             raise InvalidUnitPSmiles(
                 unit_id,
                 expected_maps,
@@ -3973,6 +4050,8 @@ class EnsembleCreator:
                 invalid_dummy_degrees,
                 expected_real_atom_count,
                 actual_real_atom_count,
+                expected_hydrogen_counts,
+                actual_hydrogen_counts,
             )
 
     def create_ensemble(
@@ -4222,6 +4301,9 @@ class EnsembleCreator:
         origin_bond_id = {str(node): bond_id for node, bond_id in labels.bond_id.items()}
         origin_endpoint = {origin: f"{origin_unit_id[origin]}.{bond_id}" for origin, bond_id in origin_bond_id.items()}
         origin_node = {str(node): node for node in self._generative_graph.nodes}
+        # A unit's stars bond at the junction orders its sites realize in chains.
+        connection_bond_orders = _connection_bond_orders(self._generative_graph)
+        origin_bond_order = {str(node): order for node, order in connection_bond_orders.items()}
 
         # The public unit representation is validated against the immutable
         # template rather than the sampled unit snapshot it renders. Besides
@@ -4231,6 +4313,7 @@ class EnsembleCreator:
         template_nodes = self._generative_graph.nodes
         template_unit_bond_ids = {unit_id: [labels.bond_id[node] for node in nodes if node in labels.bond_id] for unit_id, nodes in labels.unit_nodes.items()}
         template_unit_real_atom_counts = {unit_id: sum(not _is_connector_placeholder(template_nodes[node]) for node in nodes) for unit_id, nodes in labels.unit_nodes.items()}
+        template_unit_hydrogen_counts = _unit_hydrogen_counts(self._generative_graph, labels.unit_nodes, connection_bond_orders)
 
         unit_g2rins = _verified_unit_texts(self._generative_graph, labels)
 
@@ -4239,13 +4322,14 @@ class EnsembleCreator:
             # Unit fragments have dangling inter-unit valences: kekulize=False
             # (an aromatic ring at a connection point can't be kekulized in
             # isolation).
-            star_mol = mol_graph_to_rdkit_mol(self._unit_graph_with_stars(unit_graph, origin_bond_id), kekulize=False)
+            star_mol = mol_graph_to_rdkit_mol(self._unit_graph_with_stars(unit_graph, origin_bond_id, origin_bond_order), kekulize=False)
             unit_id = origin_unit_id[next(iter(unit_graph.nodes(data=True)))[1]["origin_idx"]]
             self._validate_unit_psmiles_mol(
                 unit_id,
                 star_mol,
                 template_unit_bond_ids[unit_id],
                 template_unit_real_atom_counts[unit_id],
+                template_unit_hydrogen_counts[unit_id],
             )
             canonical_units[unit_id] = {
                 "psmiles": rdkit_mol_to_smiles(star_mol),

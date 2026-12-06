@@ -132,7 +132,11 @@ class UnsupportedWildcardGeneration(GenerationError):
 
 
 class InvalidUnitPSmiles(GenerationError):
-    """The generated unit pSMILES violates its template-derived contract."""
+    """The generated unit pSMILES violates its template-derived contract.
+
+    Hydrogen counts are sorted ``(atomic_num, hydrogen count)`` pairs, one per
+    real atom.
+    """
 
     def __init__(
         self,
@@ -142,6 +146,8 @@ class InvalidUnitPSmiles(GenerationError):
         invalid_dummy_degrees,
         expected_real_atom_count,
         actual_real_atom_count,
+        expected_hydrogen_counts,
+        actual_hydrogen_counts,
     ):
         self.unit_id = unit_id
         self.expected_maps = tuple(expected_maps)
@@ -149,6 +155,8 @@ class InvalidUnitPSmiles(GenerationError):
         self.invalid_dummy_degrees = tuple(invalid_dummy_degrees)
         self.expected_real_atom_count = int(expected_real_atom_count)
         self.actual_real_atom_count = int(actual_real_atom_count)
+        self.expected_hydrogen_counts = tuple((int(atomic_num), int(hydrogens)) for atomic_num, hydrogens in expected_hydrogen_counts)
+        self.actual_hydrogen_counts = tuple((int(atomic_num), int(hydrogens)) for atomic_num, hydrogens in actual_hydrogen_counts)
         super().__init__(
             self.unit_id,
             self.expected_maps,
@@ -156,6 +164,8 @@ class InvalidUnitPSmiles(GenerationError):
             self.invalid_dummy_degrees,
             self.expected_real_atom_count,
             self.actual_real_atom_count,
+            self.expected_hydrogen_counts,
+            self.actual_hydrogen_counts,
         )
 
     def __str__(self):
@@ -163,7 +173,8 @@ class InvalidUnitPSmiles(GenerationError):
             "Invalid unit pSMILES generated; this is an implementation error. "
             f"unit_id={self.unit_id!r}, expected_maps={self.expected_maps!r}, actual_maps={self.actual_maps!r}, "
             f"invalid_dummy_degrees={self.invalid_dummy_degrees!r}, "
-            f"expected_real_atom_count={self.expected_real_atom_count!r}, actual_real_atom_count={self.actual_real_atom_count!r}. "
+            f"expected_real_atom_count={self.expected_real_atom_count!r}, actual_real_atom_count={self.actual_real_atom_count!r}, "
+            f"expected_hydrogen_counts={self.expected_hydrogen_counts!r}, actual_hydrogen_counts={self.actual_hydrogen_counts!r}. "
             "Please report it."
         )
 
