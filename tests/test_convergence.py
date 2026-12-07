@@ -236,7 +236,7 @@ def test_serial_retained_motif_membership_is_materialized(monkeypatch):
         }
     }
     creator._canonical_unit_prototypes = {"R0": star_graph}
-    creator._unit_graph_with_stars = staticmethod(lambda _graph, _origin_bond_id: star_graph)
+    creator._unit_graph_with_stars = staticmethod(lambda _graph, _origin_bond_id, _origin_rank=None: star_graph)
     creator._validate_unit_psmiles = lambda *args, **kwargs: None
     creator._origin_bond_id = {}
     creator._generative_graph = nx.Graph()
@@ -344,7 +344,7 @@ def test_serial_retained_motif_membership_reuses_budgeted_path_counts(monkeypatc
         }
     }
     creator._canonical_unit_prototypes = {"R0": star_graph}
-    creator._unit_graph_with_stars = staticmethod(lambda _graph, _origin_bond_id: star_graph)
+    creator._unit_graph_with_stars = staticmethod(lambda _graph, _origin_bond_id, _origin_rank=None: star_graph)
     creator._validate_unit_psmiles = lambda *args, **kwargs: None
     creator._origin_bond_id = {}
     creator._generative_graph = nx.Graph()
@@ -437,7 +437,7 @@ def test_serial_retained_bond_sequences_are_materialized(
         }
     }
     creator._canonical_unit_prototypes = {"R0": star_graph}
-    creator._unit_graph_with_stars = staticmethod(lambda _graph, _origin_bond_id: star_graph)
+    creator._unit_graph_with_stars = staticmethod(lambda _graph, _origin_bond_id, _origin_rank=None: star_graph)
     creator._validate_unit_psmiles = lambda *args, **kwargs: None
     creator._origin_bond_id = {}
     creator._generative_graph = nx.Graph()
@@ -537,7 +537,7 @@ def test_bond_only_retention_works_without_legacy_sequence_flags(monkeypatch):
         }
     }
     creator._canonical_unit_prototypes = {"R0": star_graph}
-    creator._unit_graph_with_stars = staticmethod(lambda _graph, _origin_bond_id: star_graph)
+    creator._unit_graph_with_stars = staticmethod(lambda _graph, _origin_bond_id, _origin_rank=None: star_graph)
     creator._validate_unit_psmiles = lambda *args, **kwargs: None
     creator._origin_bond_id = {}
     creator._generative_graph = nx.Graph()
@@ -706,14 +706,14 @@ def _independent_phantom_port_rows(creator, sample, pre_collapse_graph):
         ]
         if phantom_edges:
             bond_attributes = phantom_edges[0]
-            assert all(data == bond_attributes for data in phantom_edges)
+            assert all((data["bond_type"], data["aromatic"]) == (bond_attributes["bond_type"], bond_attributes["aromatic"]) for data in phantom_edges)
         else:
             external_edges = [
                 pre_collapse_graph[phantom][atom]
                 for phantom, atom in endpoints
             ]
             bond_attributes = external_edges[0]
-            assert all(data == bond_attributes for data in external_edges)
+            assert all((data["bond_type"], data["aromatic"]) == (bond_attributes["bond_type"], bond_attributes["aromatic"]) for data in external_edges)
 
         for left_index in range(len(endpoint_rows)):
             for right_index in range(left_index + 1, len(endpoint_rows)):

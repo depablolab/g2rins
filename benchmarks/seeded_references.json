@@ -444,7 +444,7 @@
     "warnings": []
   },
   "nested": {
-    "canonical_smiles": "[H]CCC(CCCC(C)N(NN(N)OC(C)OCC)OC(C)OC([H])C)N(NN(N)OC(C)OCC)OC(C)OCC",
+    "canonical_smiles": "[H]CCC(CCCC(CCCC(C)N(N[H])OC(C)OC([H])C)N(NN(N[H])OC(C)OC([H])C)OC(C)OC([H])C)N(NN(N[H])OC(C)OC([H])C)OC(C)OC([H])C",
     "contacts": [
       {
         "count": 1,
@@ -454,14 +454,14 @@
         ]
       },
       {
-        "count": 1,
+        "count": 2,
         "labels": [
           "R0.1",
           "R0.3"
         ]
       },
       {
-        "count": 2,
+        "count": 3,
         "labels": [
           "R0.2",
           "R1.3"
@@ -475,21 +475,28 @@
         ]
       },
       {
-        "count": 4,
+        "count": 3,
+        "labels": [
+          "R1.1",
+          "T1.1"
+        ]
+      },
+      {
+        "count": 5,
         "labels": [
           "R1.2",
           "R2.2"
         ]
       },
       {
-        "count": 4,
+        "count": 5,
         "labels": [
           "R2.1",
           "R2.2"
         ]
       },
       {
-        "count": 1,
+        "count": 5,
         "labels": [
           "R2.1",
           "T0.1"
@@ -497,17 +504,17 @@
       }
     ],
     "graph": {
-      "atoms": 42,
-      "bonds": 41,
+      "atoms": 61,
+      "bonds": 60,
       "elements": {
-        "1": 2,
-        "6": 24,
-        "7": 8,
-        "8": 8
+        "1": 9,
+        "6": 32,
+        "7": 10,
+        "8": 10
       },
-      "weisfeiler_lehman": "0d6e3aab23bfba6b4bda5b1eaccf2d26"
+      "weisfeiler_lehman": "fb3193942746861bf3da8feef43474a9"
     },
-    "molecular_weight": 586.776,
+    "molecular_weight": 761.02,
     "rounding_trace": [
       {
         "adopt_overshoot": true,
@@ -518,17 +525,6 @@
         "kind": "crossing",
         "proj_over": 89.114,
         "proj_under": 45.061,
-        "snapshot_valid": true
-      },
-      {
-        "adopt_overshoot": true,
-        "caps": 0,
-        "expected": 205.0,
-        "flag": null,
-        "gen": 1,
-        "kind": "crossing",
-        "proj_over": 217.166,
-        "proj_under": 119.144,
         "snapshot_valid": true
       },
       {
@@ -545,7 +541,29 @@
       {
         "adopt_overshoot": true,
         "caps": 0,
+        "expected": 205.0,
+        "flag": null,
+        "gen": 1,
+        "kind": "crossing",
+        "proj_over": 237.28,
+        "proj_under": 119.144,
+        "snapshot_valid": true
+      },
+      {
+        "adopt_overshoot": true,
+        "caps": 0,
         "expected": 73.0,
+        "flag": null,
+        "gen": 2,
+        "kind": "crossing",
+        "proj_over": 89.114,
+        "proj_under": 45.061,
+        "snapshot_valid": true
+      },
+      {
+        "adopt_overshoot": true,
+        "caps": 0,
+        "expected": 77.0,
         "flag": null,
         "gen": 2,
         "kind": "crossing",
@@ -560,14 +578,14 @@
         "flag": null,
         "gen": 1,
         "kind": "crossing",
-        "proj_over": 226.166,
+        "proj_over": 237.28,
         "proj_under": 119.144,
         "snapshot_valid": true
       },
       {
         "adopt_overshoot": true,
         "caps": 0,
-        "expected": 78.0,
+        "expected": 86.0,
         "flag": null,
         "gen": 2,
         "kind": "crossing",
@@ -578,12 +596,78 @@
       {
         "adopt_overshoot": false,
         "caps": 0,
+        "expected": 94.0,
+        "flag": null,
+        "gen": 2,
+        "kind": "crossing",
+        "proj_over": 133.167,
+        "proj_under": 89.114,
+        "snapshot_valid": true
+      },
+      {
+        "adopt_overshoot": false,
+        "caps": 0,
+        "expected": 186.0,
+        "flag": null,
+        "gen": 1,
+        "kind": "crossing",
+        "proj_over": 237.28,
+        "proj_under": 119.144,
+        "snapshot_valid": true
+      },
+      {
+        "adopt_overshoot": false,
+        "caps": 0,
+        "expected": 63.0,
+        "flag": null,
+        "gen": 2,
+        "kind": "crossing",
+        "proj_over": 89.114,
+        "proj_under": 45.061,
+        "snapshot_valid": true
+      },
+      {
+        "adopt_overshoot": true,
+        "caps": 0,
+        "expected": 89.0,
+        "flag": null,
+        "gen": 2,
+        "kind": "crossing",
+        "proj_over": 89.114,
+        "proj_under": 45.061,
+        "snapshot_valid": true
+      },
+      {
+        "adopt_overshoot": false,
+        "caps": 0,
+        "expected": 73.0,
+        "flag": null,
+        "gen": 2,
+        "kind": "crossing",
+        "proj_over": 89.114,
+        "proj_under": 45.061,
+        "snapshot_valid": true
+      },
+      {
+        "adopt_overshoot": false,
+        "caps": 0,
+        "expected": 209.0,
+        "flag": null,
+        "gen": 1,
+        "kind": "crossing",
+        "proj_over": 267.31,
+        "proj_under": 193.227,
+        "snapshot_valid": true
+      },
+      {
+        "adopt_overshoot": false,
+        "caps": 0,
         "expected": 785.0,
         "flag": null,
         "gen": 0,
         "kind": "crossing",
-        "proj_over": 851.876,
-        "proj_under": 586.776,
+        "proj_over": 1009.347,
+        "proj_under": 761.02,
         "snapshot_valid": true
       }
     ],
@@ -593,27 +677,46 @@
         "[H][*:1]"
       ],
       [
-        "CCCC[*:3]",
+        "CCCC[*:4]",
         "*N(*)N[*:2]",
-        "CCO",
-        "CCO"
-      ],
-      [
-        "*N(*)N",
-        "CCO",
-        "CCO"
-      ],
-      [
-        "CCCC",
-        "*N(*)N[*:4]",
         "CCO",
         "CCO",
         "[HH]"
       ],
       [
-        "*N(*)N",
+        "*N(*)N[*:3]",
         "CCO",
-        "CCO"
+        "CCO",
+        "[HH]"
+      ],
+      [
+        "[HH]"
+      ],
+      [
+        "CCCC[*:7]",
+        "*N(*)N[*:5]",
+        "CCO",
+        "CCO",
+        "[HH]"
+      ],
+      [
+        "*N(*)N[*:6]",
+        "CCO",
+        "CCO",
+        "[HH]"
+      ],
+      [
+        "[HH]"
+      ],
+      [
+        "CCCC",
+        "*N(*)N[*:8]",
+        "CCO",
+        "CCO",
+        "[HH]"
+      ],
+      [
+        "[HH]"
       ]
     ],
     "units": {
@@ -623,23 +726,28 @@
         "psmiles": "[H][*:1]"
       },
       "R0": {
-        "count": 2,
+        "count": 3,
         "g2rins": "[<]CC({[<] [<]NN({[<] [<]C(C)O[>]; ;  [>]}|poisson(80.0)|[H])[>]; ;  [>]}|poisson(200.0)|[H])CC[>]",
         "psmiles": "C(C[*:3])C(C[*:1])[*:2]"
       },
       "R1": {
-        "count": 4,
+        "count": 5,
         "g2rins": "[<]NN({[<] [<]C(C)O[>]; ;  [>]}|poisson(80.0)|[H])[>]",
         "psmiles": "N(N([*:2])[*:3])[*:1]"
       },
       "R2": {
-        "count": 8,
+        "count": 10,
         "g2rins": "[<]C(C)O[>]",
         "psmiles": "CC(O[*:2])[*:1]"
       },
       "T0": {
-        "count": 1,
+        "count": 5,
         "g2rins": "[<]NN({[<] [<]C(C)O[>]; ;  [>]}|poisson(80.0)|[H])[>]",
+        "psmiles": "[H][*:1]"
+      },
+      "T1": {
+        "count": 3,
+        "g2rins": "[<]CC({[<] [<]NN({[<] [<]C(C)O[>]; ;  [>]}|poisson(80.0)|[H])[>]; ;  [>]}|poisson(200.0)|[H])CC[>]",
         "psmiles": "[H][*:1]"
       }
     },

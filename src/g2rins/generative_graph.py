@@ -8,6 +8,7 @@ import warnings
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
+from enum import IntEnum
 
 import networkx as nx
 import numpy as np
@@ -25,6 +26,7 @@ from .chem_resource import (
     smi_bond_mapping,
 )
 from .exception import (
+    DoubleBondSymbolDefinition,
     ForeignControlledTermination,
     G2RINSWarning,
     IncompatibleBondTypeBondConnector,
@@ -49,8 +51,50 @@ _ATOM_CHIRAL_TOKEN_NAME = "atom_chiral_token"
 _BOND_SYMBOL_RAW_NAME = "bond_symbol_raw"
 _DOUBLE_BOND_STEREO_DEFINED_NAME = "double_bond_stereo_defined"
 _CONNECTOR_PLACEHOLDER_NAME = "is_connector_placeholder"
+_TRANSITION_ROLE_NAME = "transition_role"
+_CHIRAL_NAME = "chiral"
+_ISOTOPE_NAME = "isotope"
+_CIS_TRANS_MARK_NAME = "cis_trans_mark"
+_CHIRAL_NEIGHBOR_RANK_NAME = "chiral_neighbor_rank"
+_CIS_TRANS_FLIP_NAME = "cis_trans_flip"
 _NON_STATIC_ATTR = (_PROPAGATION_NAME, _TERMINATION_NAME, _TRANSITION_NAME)
 _STOCHASTIC_TREE_DEPTH = 10
+
+
+class TransitionRole(IntEnum):
+    """Role of a transition edge, carried by ``transition_role`` on every generative-graph edge.
+
+    NONE marks an edge that is not a transition. A STOCHASTIC transition is mediated by a bond
+    connector of the managing stochastic object and competes as a weighted option at that
+    level. A FORCED_ENTRY enters a nested stochastic object from its parent with no parent
+    bond connector on the path. A FORCED_EXIT leaves one or more nested stochastic objects
+    through their terminal bond connectors without crossing a bond connector of the nearest
+    common ancestor of source and target or of any object above it, so no level that stays
+    open has a decision to make; it is stamped with that common ancestor and fires when the
+    outermost object it leaves finalizes. A GLOBAL transition crosses stochastic families
+    (stochastic id -1) and fires after every instance has terminated. The integer encoding is
+    stable across versions.
+    """
+
+    NONE = 0
+    STOCHASTIC = 1
+    FORCED_ENTRY = 2
+    FORCED_EXIT = 3
+    GLOBAL = 4
+
+
+def _bond_order(bond_type):
+    return smi_bond_mapping.get(str(bond_type), 1)
+
+
+def _reverse_edge_data(edge_data):
+    """Edge attributes as seen from the opposite endpoint: a "/" read one way is a "\\" read the other, and the neighbor ranks swap."""
+    reversed_data = dict(edge_data)
+    if edge_data.get(_CIS_TRANS_MARK_NAME):
+        reversed_data[_CIS_TRANS_MARK_NAME] = 3 - edge_data[_CIS_TRANS_MARK_NAME]
+    if _CHIRAL_NEIGHBOR_RANK_NAME in edge_data:
+        reversed_data[_CHIRAL_NEIGHBOR_RANK_NAME] = edge_data[_CHIRAL_NEIGHBOR_RANK_NAME][::-1]
+    return reversed_data
 
 
 def is_static_edge(edge_data):
@@ -100,6 +144,67 @@ def _mark_defined_double_bond_stereochemistry(generative_graph):
 
 
 _DERIVED_NODE_FIELDS = ("unit_id", "bond_id")
+
+
+def _stochastic_ancestors(stochastic_obj):
+    """Yield the enclosing stochastic objects of ``stochastic_obj``, nearest first."""
+    ancestor = stochastic_obj.stochastic_parent
+    while ancestor is not None:
+        yield ancestor
+        ancestor = ancestor.stochastic_parent
+
+
+def _transition_role_value(edge, data):
+    """Validated integer ``transition_role`` of one edge; raises IncompatibleGenerativeGraphSchema."""
+    if _TRANSITION_ROLE_NAME not in data:
+        raise IncompatibleGenerativeGraphSchema(
+            _TRANSITION_ROLE_NAME,
+            "edges",
+            node_id=edge,
+            detail=(
+                "A graph saved before this field existed cannot be migrated, because a forced exit and a stochastic exit look the same in the graph; "
+                "rebuild it from the G2RINS string stored in its graph attribute 'g2rins_string'."
+            ),
+        )
+    value = data[_TRANSITION_ROLE_NAME]
+    valid = isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_)) and int(value) in {int(role) for role in TransitionRole}
+    if not valid:
+        raise IncompatibleGenerativeGraphSchema(
+            _TRANSITION_ROLE_NAME,
+            "edges",
+            node_id=edge,
+            reason="invalid",
+            detail=f"Expected an integer in {[int(role) for role in TransitionRole]}; received {value!r}.",
+        )
+    return int(value)
+
+
+def _check_transition_role(edge, data):
+    """Validate ``transition_role`` against the edge's transition weight and stochastic id.
+
+    NONE is the role of every edge without a transition weight and of no edge with one;
+    GLOBAL is the role of exactly the transitions stamped -1. Sampling decides by the role, so
+    a graph that contradicts itself here is refused instead of silently mis-firing.
+    """
+    role = _transition_role_value(edge, data)
+    is_transition = data.get(_TRANSITION_NAME, 0) > 0
+    if (role == TransitionRole.NONE) != (not is_transition):
+        raise IncompatibleGenerativeGraphSchema(
+            _TRANSITION_ROLE_NAME,
+            "edges",
+            node_id=edge,
+            reason="invalid",
+            detail=f"Role {role} on an edge with transition weight {data.get(_TRANSITION_NAME, 0)!r}; NONE (0) is the role of exactly the edges without a transition weight.",
+        )
+    if is_transition and (role == TransitionRole.GLOBAL) != (data.get(_EDGE_STOCHASTIC_ID_NAME) == -1):
+        raise IncompatibleGenerativeGraphSchema(
+            _TRANSITION_ROLE_NAME,
+            "edges",
+            node_id=edge,
+            reason="invalid",
+            detail=f"Role {role} with stochastic id {data.get(_EDGE_STOCHASTIC_ID_NAME)!r}; GLOBAL (4) is the role of exactly the transitions stamped -1.",
+        )
+    return role
 
 
 def _atomic_number(node, data):
@@ -695,6 +800,8 @@ def generative_graph_json_data(generative_graph):
     # edited here; _json_safe detaches every nested container before returning.
     data = nx.node_link_data(generative_graph, edges="edges")
     _normalize_connector_placeholder_flags((node["id"], node) for node in data["nodes"])
+    for edge_dict in data["edges"]:
+        _transition_role_value((edge_dict["source"], edge_dict["target"]), edge_dict)
     labels = derive_unit_labels(generative_graph)
     for node_dict in data["nodes"]:
         node = node_dict["id"]
@@ -721,10 +828,15 @@ def generative_graph_json_data(generative_graph):
 
 
 class _HalfBond:
-    def __init__(self, node, node_id: str, bond_attributes: dict):
+    def __init__(self, node, node_id: str, bond_attributes: dict, rank: int = 0):
         self.node = node
         self.node_id = node_id
         self.bond_attributes = bond_attributes
+        # Position of this bond among the node's neighbors in SMILES writing order (preceding atom first); chirality marks refer to it.
+        self.rank = rank
+
+    def with_rank(self, rank: int) -> "_HalfBond":
+        return _HalfBond(self.node, self.node_id, self.bond_attributes, rank)
 
     def __str__(self):
         return f"HalfBond({str(self.node)}, {self.node_id}, {self.bond_attributes})"
@@ -756,9 +868,10 @@ class _PartialGraph:
         half_bond_tuples = list(half_bond_tuples)
 
         new_ring_bond_map = self.ring_bond_map
+        ring_bond_pairs = []
         for ring_bond_idx in other.ring_bond_map:
             if ring_bond_idx in new_ring_bond_map:
-                half_bond_tuples.append((new_ring_bond_map[ring_bond_idx], other.ring_bond_map[ring_bond_idx]))
+                ring_bond_pairs.append((new_ring_bond_map[ring_bond_idx], other.ring_bond_map[ring_bond_idx]))
                 del new_ring_bond_map[ring_bond_idx]
             else:
                 new_ring_bond_map[ring_bond_idx] = other.ring_bond_map[ring_bond_idx]
@@ -766,6 +879,9 @@ class _PartialGraph:
         self.ring_bond_map = new_ring_bond_map
 
         self.g = nx.union(self.g, other.g)
+
+        for opening, closing in ring_bond_pairs:
+            self._close_ring_bond(opening, closing)
 
         for self_bond, other_bond in half_bond_tuples:
             if ("matching_index" in self.g.nodes[self_bond.node_id]) and ("matching_index" in other.g.nodes[other_bond.node_id]):
@@ -780,17 +896,38 @@ class _PartialGraph:
             raise ValueError(overlapping_keys)
 
         new_bond_attributes = self_half_bond_edge.bond_attributes | other_half_bond_edge.bond_attributes
+        new_bond_attributes[_CHIRAL_NEIGHBOR_RANK_NAME] = [self_half_bond_edge.rank, other_half_bond_edge.rank]
         self.g.add_edge(self_half_bond_edge.node_id, other_half_bond_edge.node_id, **new_bond_attributes)
 
     def add_ring_bond(self, ring_bond, half_bond: _HalfBond) -> bool:
+        # The digit's own bond symbol belongs to the ring bond alone, so it goes on a copy of the atom's half-bond attributes.
+        half_bond = _HalfBond(half_bond.node, half_bond.node_id, dict(half_bond.bond_attributes), half_bond.rank)
+        symbol = ring_bond.bond_symbol
+        if symbol is not None:
+            half_bond.bond_attributes[_BOND_TYPE_NAME] = symbol
+            if symbol.cis_trans_mark:
+                half_bond.bond_attributes[_CIS_TRANS_MARK_NAME] = symbol.cis_trans_mark
 
         if ring_bond.idx in self.ring_bond_map:
-            self.add_half_bond_edge(half_bond, self.ring_bond_map[ring_bond.idx])
-            del self.ring_bond_map[ring_bond.idx]
+            self._close_ring_bond(self.ring_bond_map.pop(ring_bond.idx), half_bond)
             return False
 
         self.ring_bond_map[ring_bond.idx] = half_bond
         return True
+
+    def _close_ring_bond(self, opening: _HalfBond, closing: _HalfBond) -> None:
+        closing = _HalfBond(closing.node, closing.node_id, dict(closing.bond_attributes), closing.rank)
+        # The edge runs from the opening digit to the closing one, so a mark written at the closing digit is read the other way.
+        if closing.bond_attributes.get(_CIS_TRANS_MARK_NAME):
+            closing.bond_attributes[_CIS_TRANS_MARK_NAME] = 3 - closing.bond_attributes[_CIS_TRANS_MARK_NAME]
+        both_directional = bool(opening.bond_attributes.get(_CIS_TRANS_MARK_NAME) and closing.bond_attributes.get(_CIS_TRANS_MARK_NAME))
+        for key in (_BOND_TYPE_NAME, _CIS_TRANS_MARK_NAME):
+            if key in opening.bond_attributes and key in closing.bond_attributes:
+                # Two directional symbols are read along the string, so their marks, not their spellings, decide whether they agree.
+                if not (both_directional and key == _BOND_TYPE_NAME) and str(opening.bond_attributes[key]) != str(closing.bond_attributes[key]):
+                    raise DoubleBondSymbolDefinition(self, closing.bond_attributes[key], opening.bond_attributes)
+                del closing.bond_attributes[key]
+        self.add_half_bond_edge(opening, closing)
 
     def __str__(self):
         return f"PartialGraph({self.g}, {self.left_half_bonds}, {self.right_half_bonds}, {self.ring_bond_map})"
@@ -955,14 +1092,15 @@ class GraphCreator:
     def _duplicate_static_edges(self):
         for u, v, _k, d in list(self._g.edges(keys=True, data=True)):
             if is_static_edge(d):
+                reversed_d = _reverse_edge_data(d)
                 alternate_direction_data = self._g.get_edge_data(v, u)
                 edge_found = False
                 if alternate_direction_data is not None:
                     for key in alternate_direction_data:
-                        if d == alternate_direction_data[key]:
+                        if reversed_d == alternate_direction_data[key]:
                             edge_found = True
                 if not edge_found:
-                    self._g.add_edge(v, u, **d)
+                    self._g.add_edge(v, u, **reversed_d)
 
     def __str__(self):
         return f"GraphCreator({self.g})"
@@ -1020,7 +1158,10 @@ class GraphCreator:
                 self.data_path = data_path
                 self._weight, self._combined_attr = self.create_combined_attr()
 
-            def create_combined_attr(self) -> dict | None:
+            def create_combined_attr(self) -> tuple[float, dict | None]:
+                if not self.only_bond_connectors:
+                    # A path through atoms never becomes a bond; its bond symbols are not compared.
+                    return 0.0, None
                 data = {}
                 weight = 1.0
                 weight_type_list = []
@@ -1036,16 +1177,9 @@ class GraphCreator:
                             data[_AROMATIC_NAME] |= d[_AROMATIC_NAME]
                         else:
                             data[_AROMATIC_NAME] = d[_AROMATIC_NAME]
-                    if _BOND_TYPE_NAME in d:
-                        if _BOND_TYPE_NAME in data:
-                            if str(data[_BOND_TYPE_NAME]) != str(d[_BOND_TYPE_NAME]):
-                                warnings.warn(
-                                    IncompatibleBondTypeBondConnector(str(data[_BOND_TYPE_NAME]), str(d[_BOND_TYPE_NAME])),
-                                    stacklevel=2,
-                                )
-                                return 0.0, None
-                        else:
-                            data[_BOND_TYPE_NAME] = d[_BOND_TYPE_NAME]
+                    if _BOND_TYPE_NAME in d and _BOND_TYPE_NAME not in data:
+                        data[_BOND_TYPE_NAME] = d[_BOND_TYPE_NAME]
+
                     non_static_weights = [d[attr] if attr in d else 0 for attr in non_static_attribute_list]
                     if max(non_static_weights) > 0:
                         for attr, w in zip(non_static_attribute_list, non_static_weights):
@@ -1055,6 +1189,21 @@ class GraphCreator:
                     else:
                         current_type = _STATIC_NAME
                     weight_type_list.append(current_type)
+
+                # The path runs source atom -> bond connectors -> target atom; its first and last edges are the two half bonds.
+                # Only their bond order has to agree: an unwritten bond is single, and so are the cis/trans symbols / and \.
+                source_bond, target_bond = (d.get(_BOND_TYPE_NAME, "-") for d in (self.data_path[0], self.data_path[-1]))
+                if _bond_order(source_bond) != _bond_order(target_bond):
+                    raise IncompatibleBondTypeBondConnector(str(source_bond), str(target_bond))
+                # The merged bond carries the source's written mark; a target that wrote the opposite mark on its side is
+                # placed with all its marks inverted (cis_trans_flip), which keeps the double-bond geometry written in both units.
+                source_mark = self.data_path[0].get(_CIS_TRANS_MARK_NAME, 0)
+                target_mark = self.data_path[-1].get(_CIS_TRANS_MARK_NAME, 0)
+                data[_CIS_TRANS_MARK_NAME] = source_mark or target_mark
+                data[_CIS_TRANS_FLIP_NAME] = int(bool(source_mark and target_mark and source_mark != target_mark))
+                # The ranks at the two atoms of the path are the ranks the merged bond gets.
+                data[_CHIRAL_NEIGHBOR_RANK_NAME] = [self.data_path[0].get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[0], self.data_path[-1].get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[1]]
+
                 last_rank = 0
                 max_rank = 0
                 for edge in self.edge_path:
@@ -1069,6 +1218,14 @@ class GraphCreator:
                                 target_parent = self._stochastic_id_map[id(graph.nodes[v]["stochastic_obj"].stochastic_parent)]
                                 if graph.nodes[u]["stochastic_id"] == target_parent:
                                     last_rank -= 1
+                            # A hop between the terminals of two sibling objects climbs to
+                            # their shared parent and descends again, so a join never reads
+                            # as a descent from the source's own unit.
+                            u_so = graph.nodes[u]["stochastic_obj"]
+                            v_so = graph.nodes[v]["stochastic_obj"]
+                            if u_so is not v_so and u_so.stochastic_parent is not None and u_so.stochastic_parent is v_so.stochastic_parent:
+                                max_rank = max(max_rank, last_rank + 1)
+                        #    if termination: rank +=1 ?
                         else:
                             last_rank += 1
                     max_rank = max(max_rank, last_rank)
@@ -1093,16 +1250,48 @@ class GraphCreator:
                             forced_nested_sto_id = first_descendant_so_id
                     if forced_nested_sto_id is not None:
                         data["sto_id"] = forced_nested_sto_id
+                        data["role"] = int(TransitionRole.FORCED_ENTRY)
                     else:
-                        managing_so = graph.nodes[source_node]["stochastic_obj"]
+                        source_so = graph.nodes[source_node]["stochastic_obj"]
+                        managing_so = source_so
                         for _ in range(max_rank):
                             if managing_so.stochastic_parent is not None:
                                 managing_so = managing_so.stochastic_parent
                             else:
                                 break
                         data["sto_id"] = self._stochastic_id_map[id(managing_so)]
+                        data["role"] = int(TransitionRole.STOCHASTIC)
+
+                        # Special case -- "forced exit" transition: the target lies outside the
+                        # source's SO (an ancestor's own text, or a sibling SO joined directly) and
+                        # no bond connector of the nearest common ancestor or above lies on the
+                        # path, so no level that stays open has a stochastic decision to make. The
+                        # connectors of the SOs the path leaves (the source and any SO between it
+                        # and the common ancestor) only say where each of them ends; the exit is
+                        # owed when the outermost of them finalizes. It is stamped with the
+                        # nearest common ancestor: the parent for a literal tail, the shared
+                        # parent for a join between two nested objects.
+                        target_node = self.node_path[-1]
+                        if "stochastic_obj" in graph.nodes[target_node]:
+                            target_so = graph.nodes[target_node]["stochastic_obj"]
+                            target_chain = [target_so, *_stochastic_ancestors(target_so)]
+                            # Two SOs without a common ancestor belong to different families: that
+                            # transition is global (stamped -1 below), not a forced exit.
+                            common_so = next((so for so in [source_so, *_stochastic_ancestors(source_so)] if any(so is other for other in target_chain)), None)
+                            if common_so is not None and target_so is not source_so and not any(so is source_so for so in target_chain):
+                                deciding_ids = {self._stochastic_id_map[id(so)] for so in [common_so, *_stochastic_ancestors(common_so)]}
+                                interior_ids = {
+                                    self._stochastic_id_map[id(graph.nodes[bc_node]["stochastic_obj"])]
+                                    for bc_node in self.node_path[1 : len(self.node_path) - 1]
+                                    if "stochastic_obj" in graph.nodes[bc_node]
+                                }
+                                if not interior_ids & deciding_ids:
+                                    data["sto_id"] = self._stochastic_id_map[id(common_so)]
+                                    data["role"] = int(TransitionRole.FORCED_EXIT)
                 else:
                     data["sto_id"] = None
+                    data["role"] = int(TransitionRole.STOCHASTIC)
+
                 last_weight_type = _STATIC_NAME
                 for weight_type in weight_type_list:
                     if last_weight_type != _STATIC_NAME and weight_type != _STATIC_NAME:
@@ -1266,8 +1455,86 @@ class GraphCreator:
         graph = GraphCreator._mark_aromatic_bonds(graph)
         return graph
 
+    @_docstring_format(
+        propagation_name=_PROPAGATION_NAME,
+        termination_name=_TERMINATION_NAME,
+        transition_name=_TRANSITION_NAME,
+        static_name=_STATIC_NAME,
+        stochastic_id_name=_EDGE_STOCHASTIC_ID_NAME,
+        transition_role_name=_TRANSITION_ROLE_NAME,
+        aromatic_name=_AROMATIC_NAME,
+        bond_type_name=_BOND_TYPE_NAME,
+        chiral_name=_CHIRAL_NAME,
+        isotope_name=_ISOTOPE_NAME,
+        cis_trans_mark_name=_CIS_TRANS_MARK_NAME,
+        cis_trans_flip_name=_CIS_TRANS_FLIP_NAME,
+        chiral_neighbor_rank_name=_CHIRAL_NEIGHBOR_RANK_NAME,
+        smi_bond_mapping=smi_bond_mapping,
+    )
     def get_generative_graph(self, include_bond_connectors=False, return_extra_graph_info=False):
         """Build the generative graph.
+
+        Nodes (Atoms) have the following properties:
+
+        - **atomic_num**: int Atomic number, can be converted to Chemical Symbol Name or one-hot encoding.
+        - **is_connector_placeholder**: bool True only for internal split-atom connector placeholders. User-written atoms, including wildcards, carry False.
+        - **{aromatic_name}**: bool Indicating the aromaticity of the atom.
+        - **charge**: float Nominal charge (not partial charge in Force-Fields) in elementary unit *e*.
+        - **{chiral_name}**: int Chirality of the atom as a stable code: 0 none, 1 @TH1, 2 @TH2, 3 @AL1, 4 @AL2, 5-7 @SP1-@SP3, 8-27 @TB1-@TB20, 28-57 @OH1-@OH30 (chem_resource.chirality_codes). A bare @ or @@ is resolved to the class of the atom's written degree (2 AL, 3-4 TH, 5 TB, 6 OH). The code is read against the atom's neighbors sorted by **{chiral_neighbor_rank_name}**.
+        - **{isotope_name}**: int Mass number written for the atom ([13C] gives 13); 0 when unspecified.
+        - **molecular_weight_distribution**: array[float] representing the molecular weight distribution of each stochastic object in the graph. The index of each vector is the stochastic id.
+        - **mol_molecular_weight** float Molecular Weight of the total molecular weight in the system from this molecular species. If this is unspecified by the string, negative values are used.
+        - **total_molecular_weight** float Molecular Weight of the entire material system, this is equal to the sum **mol_molecular_weight** of the comprising molecules. If only one molecule species is present, they are identical. If this is unspecified by the string, negative values are used.
+        - **unit_molar_amounts** vector[float] Molar amount of the unit (repeat unit, initiator, or terminator) to which the node belongs, at each stochastic object. Default is 1.0.
+        - **init_weight** float Molecular Weight fractions for entry points into the graph generation. If no molecular weights are specified, 1.0 is used. Negative values indicate nodes that are not starting positions for the generation.
+        - **gen_weight** float Weight to select this atom for the next generation step.
+        - **gen_hierarchy**: int Hierarchy for the selection of the atom for the next generation step. Default is 0. Atoms with a higher hierarchy number will be chosen first.
+        - **stochastic_id_tree**: vector[int] Identification of the stochastic objects to which the node belongs. The vector is ordered from nearest to farthest ancestor (e.g., first element is node stochastic id, second element is parent, third is grandparent, etc.).  All elements are -1 if not a stochastic object, element is -2 if ancestor is absent.
+
+        Edges (Bonds) have the following properties:
+
+        - **{static_name}**: bool indicating static edges, that are always present.
+        - **{propagation_name}**: float Propagation probability. If bond connectors are connecting between monomer repeat units inside stochastic objects, this indicates the probability \in [0, 1].
+        - **{termination_name}**: float Termination Probabilities. If bond connectors terminate with end-groups after the molecular weight is reached, this is the probability \in [0, 1].
+        - **{transition_name}**: float Transition Probabilities. If transitioning between stochastic objects, this is the probability to take.
+        - **{stochastic_id_name}**: integer Stochastic-object id that manages the bond. Transition bonds carry the managing SO's id (-1 for cross-family/global transitions fired after all SOs terminate); termination bonds carry the target terminator's SO id; propagation and static bonds carry the source node's SO id. -2 marks edges of the include_bond_connectors=True graph, where no assignment is performed.
+        - **{transition_role_name}**: int Role of the bond (the ``TransitionRole`` encoding, stable across versions, present on every edge): 0 not a transition; 1 stochastic -- mediated by a bond connector of the managing stochastic object, competes as a weighted option at that level; 2 forced entry -- into a nested stochastic object with no parent bond connector on the path; 3 forced exit -- out of a nested stochastic object through its terminal bond connector with no bond connector of an enclosing object on the path, fires when the instance owning the source finalizes; 4 global -- stochastic id -1. The graph with bond connectors carries 0 on every edge, its transitions are not contracted.
+        - **{bond_type_name}**: int Integer category that maps to different bond_types as follows{smi_bond_mapping}. Category 0 is an association edge (e.g. an ion pair with a trailing counterion): the atoms travel together with the unit but share no covalent bond.
+        - **{aromatic_name}**: bool Indicates aromatic bonds.
+        - **{cis_trans_mark_name}**: int Cis/trans mark of a directional single bond read from u to v: 0 none, 1 "/", 2 "\\"; the reverse edge carries the opposite mark. On a bond that joins two units it is the mark written in the source unit (the target's when the source wrote none).
+        - **{cis_trans_flip_name}**: int 1 on a bond that joins two units when the target unit wrote the opposite mark on its side of the junction: that unit is placed with all its marks inverted, which keeps the geometry written in both units. 0 otherwise.
+        - **{chiral_neighbor_rank_name}**: [int, int] Position of the bond among the written neighbors of u and of v: 0 the preceding atom, then ring closures, branches and the following atom in writing order. The **{chiral_name}** code of an atom refers to its neighbors sorted by this rank.
+
+        The graph carries the G2RINS string it was generated from as the
+        graph-level attribute **g2rins_string**, and a mapping from unit_id to
+        the G2RINS text of the token each unit originates from as the
+        graph-level attribute **unit_g2rins**. The graph-level **unit_node_ids**
+        mapping saves each unit's node IDs as a list at parse time. Consumers
+        use it to verify unit membership before quoting source text: removed
+        nodes or reassigned labels make that text unavailable. Older graphs
+        without this mapping retain unit text only if every saved unit ID is
+        still derived. A present but empty or malformed map verifies no text.
+        These attributes
+        are optional parser provenance, never required for generation.
+
+        Unit and bond labels (``unit_id``, ``bond_id``) are NOT stored on
+        nodes; they are derived annotations — compute them on demand with
+        :func:`derive_unit_labels`. The node and edge properties listed above
+        are the full graph contract: a generative model emitting
+        **atomic_num**, **is_connector_placeholder**, **{aromatic_name}**, **charge**, **num_explicit_h**,
+        **init_weight**, the **{static_name}** edge flag, the three
+        non-static weights and an integer **{transition_role_name}** on every
+        edge produces a graph that every consumer, including the label
+        derivation, can handle. Generation and export require
+        **{transition_role_name}**: 0 on every edge without a transition
+        weight, 4 on the transitions stamped -1, and consistent with the
+        edge's weight and stamp at construction; a graph that omits or
+        contradicts it is refused with ``IncompatibleGenerativeGraphSchema``.
+        Generation requires an explicit boolean
+        **is_connector_placeholder** on zero-number nodes: True identifies an
+        internal placeholder; False identifies a user wildcard, which can be
+        parsed and exported but cannot be used for ensemble generation. Older
+        graphs without zero-number nodes may omit this attribute.
 
         Legacy distributions retain 12-wide vectors. Models containing direct
         mwd(Mw, Mn) Gamma number-target-mass distributions use 16-wide vectors
@@ -1303,6 +1570,13 @@ class GraphCreator:
             from ._mwd_transport import MWD_SCHEMA
             generative_graph.graph["molecular_weight_distribution_schema"] = MWD_SCHEMA
 
+        # Written degree of each atom: its distinct bond ranks (alternative connectors share one) plus the bracket H count.
+        ranks_at_node = defaultdict(set)
+        for u, v, d in graph.edges(data=True):
+            if _CHIRAL_NEIGHBOR_RANK_NAME in d and str(d.get(_BOND_TYPE_NAME, "")) != ".":
+                ranks_at_node[u].add(d[_CHIRAL_NEIGHBOR_RANK_NAME][0])
+                ranks_at_node[v].add(d[_CHIRAL_NEIGHBOR_RANK_NAME][1])
+
         for node, data in graph.nodes(data=True):
             obj = data["obj"]
             try:
@@ -1336,6 +1610,14 @@ class GraphCreator:
             except AttributeError:
                 charge = float("nan")
 
+            chiral = 0
+            chiral_spec = getattr(obj, "chiral", None)
+            if chiral_spec is not None:
+                h_count = getattr(obj, "h_count", None)
+                chiral = chiral_spec.code(len(ranks_at_node[node]) + (h_count.num if h_count is not None else 0), str(obj))
+            isotope_spec = getattr(obj, "isotope", None)
+            isotope = isotope_spec.num_nuclei if isotope_spec is not None else 0
+
             # Explicit hydrogen count of AROMATIC bracket atoms that write one
             # (e.g. [nH]). Only aromatic atoms need this: it is the one case where
             # valence inference fails (an aromatic ring bond is over-counted, and
@@ -1358,9 +1640,9 @@ class GraphCreator:
                     num_explicit_h = -1
             atom_chiral_token = None
             try:
-                chiral = obj.chiral
-                if chiral is not None:
-                    atom_chiral_token = str(chiral)
+                written_chiral = obj.chiral
+                if written_chiral is not None:
+                    atom_chiral_token = str(written_chiral)
             except AttributeError:
                 pass
 
@@ -1405,6 +1687,8 @@ class GraphCreator:
                 _AROMATIC_NAME: aromatic,
                 "charge": charge,
                 "num_explicit_h": int(num_explicit_h),
+                _CHIRAL_NAME: chiral,
+                _ISOTOPE_NAME: isotope,
                 "molecular_weight_distribution": MW_distribution_array,
                 "mol_molecular_weight": mol_molecular_weight,
                 "total_molecular_weight": total_molecular_weight,
@@ -1425,6 +1709,7 @@ class GraphCreator:
             d.setdefault(_TERMINATION_NAME, 0)
             d.setdefault(_TRANSITION_NAME, 0)
             d.setdefault(_EDGE_STOCHASTIC_ID_NAME, -2)  # -2 = unassigned; real ids start at 0, -1 is the global level
+            d.setdefault(_TRANSITION_ROLE_NAME, int(TransitionRole.NONE))
 
             if _BOND_TYPE_NAME in d:
                 bond_symbol_raw = str(d[_BOND_TYPE_NAME])
@@ -1434,6 +1719,9 @@ class GraphCreator:
             else:
                 d[_BOND_TYPE_NAME] = 1
             d.setdefault(_AROMATIC_NAME, False)
+            d.setdefault(_CIS_TRANS_MARK_NAME, 0)
+            d.setdefault(_CIS_TRANS_FLIP_NAME, 0)
+            d.setdefault(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])
 
             generative_graph.add_edge(u, v, **d)
 
@@ -1453,8 +1741,10 @@ class GraphCreator:
 
                         if source_ids & target_ids:
                             d[_EDGE_STOCHASTIC_ID_NAME] = d["sto_id"]
+                            d[_TRANSITION_ROLE_NAME] = d.get("role", int(TransitionRole.STOCHASTIC))
                         else:
                             d[_EDGE_STOCHASTIC_ID_NAME] = -1
+                            d[_TRANSITION_ROLE_NAME] = int(TransitionRole.GLOBAL)
                     elif d.get(_TERMINATION_NAME, 0) > 0:
                         # Termination edges: stochastic_id = target node's SO.
                         # A node in an inner SO may have terminators at multiple SO levels;
@@ -1467,6 +1757,7 @@ class GraphCreator:
                 for _u, _v, _k, d in generative_graph.out_edges(node, keys=True, data=True):
                     d.pop("rank", None)
                     d.pop("sto_id", None)
+                    d.pop("role", None)
 
             termination_resolutions = _resolve_termination_levels(generative_graph)
 

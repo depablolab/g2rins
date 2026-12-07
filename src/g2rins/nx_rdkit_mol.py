@@ -5,6 +5,9 @@ import threading
 import warnings
 from collections import deque
 
+from .chem_resource import chirality_code_classes
+from .exception import ChiralityNotApplied
+
 # Map zero means "unmapped" in RDKit; sequence connection indices start at zero.
 _ATOM_MAP_OFFSET = 1
 
@@ -40,6 +43,8 @@ def _apply_atom_chirality_tokens(mol, mol_graph, graph_idx_to_mol_idx, chem):
     unsupported_tokens = set()
 
     for graph_idx, data in mol_graph.nodes(data=True):
+        if "chiral" in data:
+            continue
         token = data.get("atom_chiral_token")
         if token is None:
             continue
@@ -333,6 +338,40 @@ def _run_with_big_stack(fn, *args):
     return result[0]
 
 
+# Trans ligand pairs of each square-planar class, by written position of the four neighbors.
+_SQUARE_PLANAR_TRANS_PAIRS = {
+    1: {frozenset((0, 2)), frozenset((1, 3))},
+    2: {frozenset((0, 1)), frozenset((2, 3))},
+    3: {frozenset((0, 3)), frozenset((1, 2))},
+}
+
+
+def _apply_chirality(mol, mol_idx, code, ranks, Chem):
+    """Set the chiral tag of atom ``mol_idx`` from its chirality code and the written ranks of its bonds in bond order.
+
+    Returns the chirality class when it cannot be applied to the RDKit molecule, else None.
+    """
+    klass, order = chirality_code_classes[code]
+    atom = mol.GetAtomWithIdx(mol_idx)
+    if klass == "TH":
+        # RDKit reads the tag against bond order; the mark was written against SMILES order. Correct the parity of the
+        # permutation between the two, counting an implicit H or lone pair written before any neighbor (no rank-0 bond
+        # on a three-coordinate atom) as one more swap.
+        swaps = sum(a > b for i, a in enumerate(ranks) for b in ranks[i + 1 :]) + (len(ranks) == 3 and 0 not in ranks)
+        clockwise = (order == 2) != bool(swaps % 2)
+        atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CW if clockwise else Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
+        return None
+    if klass == "SP" and len(ranks) == 4:
+        # The class is the trans pairing of the four neighbors; restate that pairing in bond order.
+        written_position = {rank: position for position, rank in enumerate(sorted(ranks))}
+        bond_position = {written_position[rank]: position for position, rank in enumerate(ranks)}
+        pairing = {frozenset(bond_position[w] for w in pair) for pair in _SQUARE_PLANAR_TRANS_PAIRS[order]}
+        atom.SetChiralTag(Chem.ChiralType.CHI_SQUAREPLANAR)
+        atom.SetIntProp("_chiralPermutation", next(p for p, pairs in _SQUARE_PLANAR_TRANS_PAIRS.items() if pairs == pairing))
+        return None
+    return klass
+
+
 def mol_graph_to_rdkit_mol(
     mol_graph,
     kekulize=True,
@@ -370,14 +409,19 @@ def mol_graph_to_rdkit_mol(
         if bond_attr["bond_type"] == 4:
             return Chem.BondType.QUADRUPLE
 
+    bond_dirs = {1: Chem.BondDir.ENDUPRIGHT, 2: Chem.BondDir.ENDDOWNRIGHT}
+
     if native_stage_callback is not None:
         native_stage_callback("build")
     mol = Chem.RWMol()
     graph_idx_to_mol_idx = {}
+    neighbor_ranks = {}  # mol atom index -> written rank of each of its bonds, in the order the bonds were added
     for graph_idx, data in mol_graph.nodes(data=True):
         atom = Chem.Atom(data["atomic_num"])
         atom.SetIsAromatic(data["aromatic"])
         atom.SetFormalCharge(data["charge"])
+        if int(data.get("isotope") or 0) > 0:
+            atom.SetIsotope(int(data["isotope"]))
         # Preserve the written H count of aromatic bracket atoms that specify one
         # (e.g. [nH]); a negative value (or a caller-supplied None) leaves RDKit to
         # infer implicit H by valence. This is a public API taking a caller-built
@@ -398,30 +442,47 @@ def mol_graph_to_rdkit_mol(
         # counterion renders as a separate "." fragment.
         if attr["bond_type"] == 0:
             continue
+        # cis_trans_mark and chiral_neighbor_rank are read in the orientation edges() yields the edge (lower to higher atom id for sampled graphs).
         u_mol_idx = graph_idx_to_mol_idx[u]
         v_mol_idx = graph_idx_to_mol_idx[v]
         if mol.GetBondBetweenAtoms(u_mol_idx, v_mol_idx) is not None:
             continue
-        mol.AddBond(u_mol_idx, v_mol_idx, convert_bond_type(attr))
+        num_bonds = mol.AddBond(u_mol_idx, v_mol_idx, convert_bond_type(attr))
+        if "cis_trans_mark" in attr:
+            mol.GetBondWithIdx(num_bonds - 1).SetBondDir(bond_dirs.get(attr["cis_trans_mark"], Chem.BondDir.NONE))
+        for node, rank in zip((u, v), attr.get("chiral_neighbor_rank", (0, 0))):
+            neighbor_ranks.setdefault(graph_idx_to_mol_idx[node], []).append(rank)
+
+    not_applied = set()
+    for graph_idx, data in mol_graph.nodes(data=True):
+        code = int(data.get("chiral") or 0)
+        if code:
+            mol_idx = graph_idx_to_mol_idx[graph_idx]
+            klass = _apply_chirality(mol, mol_idx, code, neighbor_ranks.get(mol_idx, []), Chem)
+            if klass is not None:
+                not_applied.add(klass)
+    for klass in sorted(not_applied):
+        warnings.warn(ChiralityNotApplied(klass), stacklevel=2)
 
     _apply_atom_chirality_tokens(mol, mol_graph, graph_idx_to_mol_idx, Chem)
-    suppressed_bond_keys = _warn_and_collect_unresolved_directional_markers(
-        mol_graph,
-        strip_unresolved_directional_markers=strip_unresolved_directional_markers,
-    )
-    _apply_directional_bond_tokens(
-        mol,
-        mol_graph,
-        graph_idx_to_mol_idx,
-        Chem,
-        suppressed_bond_keys=suppressed_bond_keys,
-    )
+    if not any("cis_trans_mark" in attr for _u, _v, attr in mol_graph.edges(data=True)):
+        suppressed_bond_keys = _warn_and_collect_unresolved_directional_markers(
+            mol_graph,
+            strip_unresolved_directional_markers=strip_unresolved_directional_markers,
+        )
+        _apply_directional_bond_tokens(
+            mol,
+            mol_graph,
+            graph_idx_to_mol_idx,
+            Chem,
+            suppressed_bond_keys=suppressed_bond_keys,
+        )
     if kekulize:
         has_stereochemistry = any(
-            data.get("atom_chiral_token")
+            data.get("chiral") or data.get("atom_chiral_token")
             for _node, data in mol_graph.nodes(data=True)
         ) or any(
-            data.get("bond_symbol_raw") in {"/", "\\"}
+            data.get("cis_trans_mark") or data.get("bond_symbol_raw") in {"/", "\\"}
             for _u, _v, data in mol_graph.edges(data=True)
         )
         use_fast_ring_path = (

@@ -26,6 +26,11 @@ class BondSymbol(G2rinsBase):
     def generate_string(self, extension):
         return self._symbol
 
+    @property
+    def cis_trans_mark(self) -> int:
+        """Cis/trans mark of a directional single bond: 1 for "/", 2 for "\\", 0 when it carries none."""
+        return {"/": 1, "\\": 2}.get(self._symbol, 0)
+
 
 class RingBond(G2rinsBase):
     def __init__(self, children: list):
@@ -60,6 +65,10 @@ class RingBond(G2rinsBase):
     @property
     def idx(self) -> int:
         return self._num
+
+    @property
+    def bond_symbol(self) -> None | BondSymbol:
+        return self._bond_symbol
 
 
 class BondConnectorSymbol(G2rinsBase):

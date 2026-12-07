@@ -8,7 +8,11 @@ import networkx as nx
 from .generative_graph import (
     _AROMATIC_NAME,
     _BOND_TYPE_NAME,
+    _CHIRAL_NAME,
+    _CHIRAL_NEIGHBOR_RANK_NAME,
+    _CIS_TRANS_MARK_NAME,
     _CONNECTOR_PLACEHOLDER_NAME,
+    _ISOTOPE_NAME,
 )
 
 
@@ -48,6 +52,8 @@ def _fixed_ensemble_json_data(
                 _AROMATIC_NAME,
                 "charge",
                 "num_explicit_h",
+                _CHIRAL_NAME,
+                _ISOTOPE_NAME,
                 "origin_idx",
             )
             for node_data in data["nodes"]:
@@ -65,7 +71,7 @@ def _fixed_ensemble_json_data(
                 edge_data.clear()
                 edge_data["source"] = original["source"]
                 edge_data["target"] = original["target"]
-                for name in (_BOND_TYPE_NAME, _AROMATIC_NAME):
+                for name in (_BOND_TYPE_NAME, _AROMATIC_NAME, _CIS_TRANS_MARK_NAME, _CHIRAL_NEIGHBOR_RANK_NAME):
                     if name in original:
                         edge_data[name] = original[name]
             return data

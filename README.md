@@ -22,6 +22,7 @@ G2RINS encodes repeat units, end groups, connectivity, architecture, composition
 - Encodes polymer connectivity, architecture, composition, and molecular-weight distributions
 - Converts G2RINS strings into generative graphs
 - Generates molecular ensembles as SMILES strings, RDKit molecules, or molecular graphs
+- Carries stereochemistry (`@`, `@@`, `/`, `\`) and isotopes (`[13C]`) from the string into the graphs, the molecules and the P-SMILES
 
 ---
 
@@ -40,22 +41,22 @@ G2RINS is described in our ChemRxiv preprint:
 Requires Python ≥ 3.10.
 
 **Version scope:** this README and the [documentation index](docs/index.md)
-describe the current development tree. The tagged **v1.0.0** install below is
-the initial release, not a promise of the development API. Convergence,
+describe the current development tree. The tagged **v1.1.0** install below is
+a release, not a promise of the development API. Convergence,
 `sequence_unit_ids`, topology/motif exports, building-block statistics, and
 format-v2 migration guidance here describe unreleased development behavior.
 See [CHANGELOG.md](CHANGELOG.md) before upgrading; no later release is asserted.
 
-Install the tagged v1.0.0 release directly from GitHub:
+Install the tagged v1.1.0 release directly from GitHub:
 
 ```bash
-pip install "g2rins @ git+https://github.com/depablolab/g2rins.git@v1.0.0"
+pip install "g2rins @ git+https://github.com/depablolab/g2rins.git@v1.1.0"
 ```
 
-To install the development version on `main` (not a tagged release):
+To install the latest development version from `next`, the branch that collects reviewed changes ahead of the next release:
 
 ```bash
-pip install "g2rins @ git+https://github.com/depablolab/g2rins.git@main"
+pip install "g2rins @ git+https://github.com/depablolab/g2rins.git@next"
 ```
 
 The `next` branch is the release-candidate integration line; use the branch

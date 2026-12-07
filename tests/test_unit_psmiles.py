@@ -252,8 +252,8 @@ def test_json_export_stops_before_writing_invalid_unit_psmiles(tmp_path, monkeyp
     creator = _make_creator(PEI)
     original = creator._unit_graph_with_stars
 
-    def malformed_renderer(unit_graph, origin_bond_id):
-        star_graph = original(unit_graph, origin_bond_id)
+    def malformed_renderer(unit_graph, origin_bond_id, *args, **kwargs):
+        star_graph = original(unit_graph, origin_bond_id, *args, **kwargs)
         star_graph.add_node(("invalid-unmapped-star", len(star_graph)), atomic_num=0, aromatic=False, charge=0)
         return star_graph
 

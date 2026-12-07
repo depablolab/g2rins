@@ -188,6 +188,29 @@ def test_shared_node_edge_attribute_aliases_preserved_but_detached():
     assert actual._node[1]["charge"] == 0
 
 
+def test_stereo_rank_lists_are_copied_with_aliases_preserved():
+    graph = _prototype()
+    ranks = [1, 2]
+    graph._adj[0][1]["chiral_neighbor_rank"] = ranks
+    graph._adj[1][2]["chiral_neighbor_rank"] = ranks
+    left = _copy_unit_graph(graph, deepcopy=_no_fallback)
+    right = _copy_unit_graph(graph, deepcopy=_no_fallback)
+
+    left_ranks = left._adj[0][1]["chiral_neighbor_rank"]
+    assert left_ranks is left._adj[1][2]["chiral_neighbor_rank"]
+    assert left_ranks is not ranks
+    left_ranks[0] = 9
+    assert ranks == right._adj[0][1]["chiral_neighbor_rank"] == [1, 2]
+
+
+@pytest.mark.parametrize("ranks", [[1], [1, True], [1, []], (1, 2)])
+def test_invalid_stereo_rank_lists_use_deepcopy(ranks):
+    graph = _prototype()
+    graph._adj[0][1]["chiral_neighbor_rank"] = ranks
+    sentinel = object()
+    assert _copy_unit_graph(graph, deepcopy=lambda value: sentinel) is sentinel
+
+
 _GUARDS = (
     "directed", "multigraph", "graph-subclass", "view", "instance-dict-subclass",
     "extra-attribute", "nonstring-field", "string-subclass-field",

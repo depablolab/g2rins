@@ -125,8 +125,8 @@ def test_create_ensemble_json_file_mol_graph_chains(tmp_path):
     assert data["format"]["chain_format"] == "mol_graph"
     stored_chains = data["ensemble"]["chains"]
     assert len(stored_chains) == 2
-    node_keys = ["id", "atomic_num", "is_connector_placeholder", "aromatic", "charge", "num_explicit_h", "origin_idx"]
-    edge_keys = ["source", "target", "bond_type", "aromatic"]
+    node_keys = ["id", "atomic_num", "is_connector_placeholder", "aromatic", "charge", "num_explicit_h", "chiral", "isotope", "origin_idx"]
+    edge_keys = ["source", "target", "bond_type", "aromatic", "cis_trans_mark", "chiral_neighbor_rank"]
     for chain_data, chain_graph in zip(stored_chains, chains, strict=True):
         # The file carries the atom and bond attributes plus the template
         # provenance, in a fixed key order, and no sampler bookkeeping.

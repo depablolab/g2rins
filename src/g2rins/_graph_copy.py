@@ -52,6 +52,7 @@ def _copy_unit_graph(graph, *, deepcopy=deepcopy):
             return deepcopy(graph)
         structural_ids.add(id(neighbors))
     attribute_copies = {}
+    rank_copies = {}
 
     def copy_attributes(attributes):
         if type(attributes) is not dict or id(attributes) in structural_ids:
@@ -59,12 +60,22 @@ def _copy_unit_graph(graph, *, deepcopy=deepcopy):
         identity = id(attributes)
         if identity in attribute_copies:
             return attribute_copies[identity]
-        if any(
-            id(type(key)) not in _PLAIN_SCALAR_IDS or id(type(value)) not in _PLAIN_SCALAR_IDS
-            for key, value in attributes.items()
-        ):
-            return None
         copied = attributes.copy()
+        for key, value in attributes.items():
+            if id(type(key)) not in _PLAIN_SCALAR_IDS:
+                return None
+            if id(type(value)) in _PLAIN_SCALAR_IDS:
+                continue
+            if (
+                key != "chiral_neighbor_rank"
+                or type(value) is not list
+                or len(value) != 2
+                or any(type(rank) is not int for rank in value)
+            ):
+                return None
+            if id(value) not in rank_copies:
+                rank_copies[id(value)] = value.copy()
+            copied[key] = rank_copies[id(value)]
         attribute_copies[identity] = copied
         return copied
 
