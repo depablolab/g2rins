@@ -54,7 +54,8 @@ def test_two_chains_three_motif_occurrences_but_two_chain_presences():
     result = statistics.finalize()
     assert result["accepted_count"] == statistics.chain_count == 2
     assert result["building_blocks"] == [
-        {"unit_id": unit, "occurrence_count": 3, "chain_presence_count": 2}
+        {"unit_id": unit, "occurrence_count": 3, "chain_presence_count": 2,
+         "connected_region_count": 3, "mean_connected_region_size": 1.0}
         for unit in ("A", "B")
     ]
     assert len(result["neighborhoods"]) == 2
@@ -184,6 +185,42 @@ def test_site_denominator_is_all_occupied_endpoints_not_chains_or_targets():
     assert all(value == pytest.approx(1) for value in sums.values())
 
 
+def test_connected_regions_pool_components_not_per_chain_means():
+    statistics = _BuildingBlockStatistics()
+    statistics.update(*_sample(["A", "A", "A", "A", "A", "B"], [
+        _edge(0, 1), _edge(0, 2), _edge(0, 3), _edge(1, 2),
+        _edge(0, 1), _edge(4, 4), _edge(3, 5), _edge(3, 4, bond="0"),
+    ]))
+    statistics.update(*_sample(["A", "A"], [_edge(0, 1)]))
+    blocks = {row["unit_id"]: row for row in statistics.finalize()["building_blocks"]}
+    assert blocks["A"]["occurrence_count"] == 7
+    assert blocks["A"]["connected_region_count"] == 3
+    assert blocks["A"]["mean_connected_region_size"] == pytest.approx(7 / 3)
+    assert blocks["B"]["mean_connected_region_size"] == 1
+
+
+def test_different_unit_between_occurrences_does_not_join_regions():
+    result = _result(["A", "B", "A"], [_edge(0, 1), _edge(1, 2)])
+    blocks = {row["unit_id"]: row for row in result["building_blocks"]}
+    assert blocks["A"]["connected_region_count"] == 2
+    assert blocks["A"]["mean_connected_region_size"] == 1
+
+
+def test_site_neighbor_probabilities_pool_target_sites_and_bond_types():
+    result = _result(["A", "A", "B", "B", "C"], [
+        _edge(0, 1, "1", "1"), _edge(0, 2, "1", "2"),
+        _edge(0, 3, "1", "3", "2"), _edge(0, 4, "1", "4"),
+    ])
+    rows = {
+        row["target_unit"]: row for row in result["site_neighbor_probabilities"]
+        if (row["source_unit"], row["source_site"]) == ("A", "1")
+    }
+    assert rows["A"]["endpoint_count"] == 2
+    assert rows["B"]["endpoint_count"] == 2
+    assert rows["B"]["occupied_endpoint_count"] == 5
+    assert rows["B"]["probability"] == pytest.approx(2 / 5)
+
+
 def test_empty_samples_count_and_empty_finalization_schema():
     statistics = _BuildingBlockStatistics()
     empty = statistics.finalize()
@@ -192,7 +229,9 @@ def test_empty_samples_count_and_empty_finalization_schema():
         "accepted_count": 0,
         "neighborhood_definition": "root-incident-covalent-multistar/v1",
         "probability_definition": "conditional-on-occupied-source-site-endpoints",
+        "connected_region_definition": "same-unit-covalent-connected-components/v1",
         "building_blocks": [], "neighborhoods": [], "site_connections": [],
+        "site_neighbor_probabilities": [],
     }
     statistics.update(*_sample([]))
     statistics.update(*_sample([]))

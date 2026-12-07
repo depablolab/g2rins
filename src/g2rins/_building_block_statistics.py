@@ -41,6 +41,7 @@ class _BuildingBlockStatistics:
         self.chain_count = 0
         self._units = Counter()
         self._unit_presence = Counter()
+        self._connected_regions = Counter()
         self._neighborhoods = Counter()
         self._neighborhood_presence = Counter()
         self._endpoints = Counter()
@@ -73,6 +74,15 @@ class _BuildingBlockStatistics:
         # Occurrence IDs are temporary grouping addresses, not motif identity.
         incident = [{} for _ in labels]
         endpoints = Counter()
+        parents = list(range(len(labels)))
+        sizes = [1] * len(labels)
+
+        def find(index):
+            while parents[index] != index:
+                parents[index] = parents[parents[index]]
+                index = parents[index]
+            return index
+
         for edge in edges:
             if not isinstance(edge, (tuple, list)) or len(edge) != 3:
                 raise ValueError("edge must contain two occurrence indices and a token")
@@ -91,6 +101,13 @@ class _BuildingBlockStatistics:
                 raise ValueError("sites must be canonical positive decimal strings")
             if bond == "0":
                 continue
+            if labels[left] == labels[right]:
+                left_root, right_root = find(left), find(right)
+                if left_root != right_root:
+                    if sizes[left_root] < sizes[right_root]:
+                        left_root, right_root = right_root, left_root
+                    parents[right_root] = left_root
+                    sizes[left_root] += sizes[right_root]
             for source, target, source_site, target_site in (
                 (left, right, left_site, right_site),
                 (right, left, right_site, left_site),
@@ -101,6 +118,9 @@ class _BuildingBlockStatistics:
                            target_site, bond, aromatic)] += 1
 
         units = Counter(labels)
+        connected_regions = Counter(
+            labels[index] for index in range(len(labels)) if find(index) == index
+        )
         neighborhoods = Counter()
         for center, groups in enumerate(incident):
             neighbors = tuple(sorted(
@@ -111,6 +131,7 @@ class _BuildingBlockStatistics:
 
         self._units.update(units)
         self._unit_presence.update(units.keys())
+        self._connected_regions.update(connected_regions)
         self._neighborhoods.update(neighborhoods)
         self._neighborhood_presence.update(neighborhoods.keys())
         self._endpoints.update(endpoints)
@@ -129,6 +150,7 @@ class _BuildingBlockStatistics:
             raise TypeError("expected building-block statistics counters")
         self._units.update(other._units)
         self._unit_presence.update(other._unit_presence)
+        self._connected_regions.update(other._connected_regions)
         self._neighborhoods.update(other._neighborhoods)
         self._neighborhood_presence.update(other._neighborhood_presence)
         self._endpoints.update(other._endpoints)
@@ -165,8 +187,10 @@ class _BuildingBlockStatistics:
             })
 
         occupied = Counter()
+        neighbors = Counter()
         for key, count in self._endpoints.items():
             occupied[key[:2]] += count
+            neighbors[key[:3]] += count
         site_connections = []
         for key, count in sorted(self._endpoints.items()):
             source, source_site, target, target_site, bond, aromatic = key
@@ -187,11 +211,20 @@ class _BuildingBlockStatistics:
             "accepted_count": self.chain_count,
             "neighborhood_definition": "root-incident-covalent-multistar/v1",
             "probability_definition": "conditional-on-occupied-source-site-endpoints",
+            "connected_region_definition": "same-unit-covalent-connected-components/v1",
             "building_blocks": [
                 {"unit_id": unit, "occurrence_count": count,
-                 "chain_presence_count": self._unit_presence[unit]}
+                 "chain_presence_count": self._unit_presence[unit],
+                 "connected_region_count": self._connected_regions[unit],
+                 "mean_connected_region_size": count / self._connected_regions[unit]}
                 for unit, count in sorted(self._units.items())
             ],
             "neighborhoods": neighborhoods,
             "site_connections": site_connections,
+            "site_neighbor_probabilities": [
+                {"source_unit": source, "source_site": site, "target_unit": target,
+                 "endpoint_count": count, "occupied_endpoint_count": occupied[source, site],
+                 "probability": count / occupied[source, site]}
+                for (source, site, target), count in sorted(neighbors.items())
+            ],
         }

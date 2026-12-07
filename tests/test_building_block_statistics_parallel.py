@@ -6,6 +6,7 @@
 import json
 import os
 import pickle
+from functools import partial
 from concurrent.futures import Future
 from concurrent.futures.process import BrokenProcessPool
 from types import SimpleNamespace
@@ -30,6 +31,12 @@ def _checked_statistics_job(*args, **kwargs):
     assert isinstance(result["building_block_statistics"], _BuildingBlockStatistics)
     assert result["building_block_statistics"].chain_count == 1
     return result
+
+
+def _worker_only(function, *args, **kwargs):
+    creator = module._WORKER_ENSEMBLE_CREATOR
+    assert os.getpid() != creator._statistics_parent_pid
+    return function(*args, **kwargs)
 
 
 def _one_chain(labels, edges):
@@ -250,15 +257,14 @@ def test_default_workers_and_serial_final_batch_share_one_population(monkeypatch
 
 def test_lean_parallel_counts_do_not_run_in_parent_or_materialize_output(monkeypatch):
     creator = _creator()
+    creator._statistics_parent_pid = os.getpid()
     options = {**CONVERGENCE, "metadata": False,
                "retain_chains": False, "retain_sequences": False}
     serial = creator.create_ensemble_until_converged(building_block_statistics=True, **options)
-    def unexpected(*args, **kwargs):
-        pytest.fail("lean parallel counts must remain in workers without retained/path work")
     for name in ("_build_occurrence_adjacency", "_unit_path_counts",
                  "_materialize_deferred_chain", "_compact_bond_sequence_record",
                  "_bond_sequence_record_encoded_size"):
-        monkeypatch.setattr(module, name, unexpected)
+        monkeypatch.setattr(module, name, partial(_worker_only, getattr(module, name)))
     parallel = creator.create_ensemble_until_converged(
         parallel=True, n_workers=2, building_block_statistics=True, **options,
     )

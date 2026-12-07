@@ -61,11 +61,27 @@ def _bond_record_oracle(records):
     occurrence: use non-H caps, since topology omits ordinary terminal H.
     """
     units, unit_presence = Counter(), Counter()
+    regions = Counter()
     stars, star_presence = Counter(), Counter()
     endpoints, endpoint_presence = Counter(), Counter()
     for record in records:
         labels = dict(record["occurrences"])
         local_units = Counter(labels.values())
+        remaining = set(labels)
+        neighbors_by_occurrence = defaultdict(set)
+        for left, _left_site, right, _right_site, bond, _aromatic in record["edges"]:
+            if bond != "0" and labels[left] == labels[right]:
+                neighbors_by_occurrence[left].add(right)
+                neighbors_by_occurrence[right].add(left)
+        while remaining:
+            root = remaining.pop()
+            regions[labels[root]] += 1
+            pending = [root]
+            while pending:
+                node = pending.pop()
+                reached = neighbors_by_occurrence[node] & remaining
+                remaining.difference_update(reached)
+                pending.extend(reached)
         local_stars, local_endpoints = Counter(), Counter()
         for root, root_label in labels.items():
             groups = defaultdict(list)
@@ -96,17 +112,23 @@ def _bond_record_oracle(records):
         endpoint_presence.update(local_endpoints.keys())
 
     occupied = Counter()
+    neighbors = Counter()
     for (source, site, *_rest), count in endpoints.items():
         occupied[source, site] += count
+    for (source, site, target, *_rest), count in endpoints.items():
+        neighbors[source, site, target] += count
     return {
         "schema": "building-block-statistics/v1",
         "population": "all-accepted-samples",
         "accepted_count": len(records),
         "neighborhood_definition": "root-incident-covalent-multistar/v1",
         "probability_definition": "conditional-on-occupied-source-site-endpoints",
+        "connected_region_definition": "same-unit-covalent-connected-components/v1",
         "building_blocks": [
             {"unit_id": unit, "occurrence_count": count,
-             "chain_presence_count": unit_presence[unit]}
+             "chain_presence_count": unit_presence[unit],
+             "connected_region_count": regions[unit],
+             "mean_connected_region_size": count / regions[unit]}
             for unit, count in sorted(units.items())
         ],
         "neighborhoods": [
@@ -140,5 +162,11 @@ def _bond_record_oracle(records):
             }
             for key, count in sorted(endpoints.items())
             for source, source_site, target, target_site, bond, aromatic in [key]
+        ],
+        "site_neighbor_probabilities": [
+            {"source_unit": source, "source_site": site, "target_unit": target,
+             "endpoint_count": count, "occupied_endpoint_count": occupied[source, site],
+             "probability": count / occupied[source, site]}
+            for (source, site, target), count in sorted(neighbors.items())
         ],
     }

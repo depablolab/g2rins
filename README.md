@@ -143,13 +143,25 @@ and [support matrix](docs/index.md#feature-support-matrix).
 
 ### Neighborhood and probability semantics
 
-Moved to [neighborhood and probability semantics](docs/building-block-statistics.md#neighborhood-and-probability-semantics).
-This heading remains for existing links.
+Each building-block row additionally reports `connected_region_count` and
+`mean_connected_region_size`. A region is a connected component in the
+same-`unit_id` subgraph, using covalent bonds only; occurrences of another unit
+do not connect regions, and association bonds are excluded. Thus branches and
+cycles count as components rather than being reduced to a path length. The mean
+is pooled across all accepted samples: `occurrence_count / connected_region_count`.
+
+`site_neighbor_probabilities` groups directed covalent endpoints by source
+unit/site and target unit, aggregating target sites and bond types.
+`endpoint_count` is divided by all occupied endpoints for that source
+unit/site. It is an ensemble-level structural probability, not a
+polymerization transition probability.
 
 ### Result dictionary: building-block-statistics/v1
 
-Moved to the [complete result dictionary](docs/building-block-statistics.md#result-dictionary-building-block-statisticsv1).
-This heading remains for existing links.
+The result includes the `connected_region_definition` field and
+`site_neighbor_probabilities` array in addition to the existing occurrence,
+neighborhood, and endpoint counts. Region and endpoint counts are pooled
+before means/probabilities are calculated; no per-sample averages are taken.
 
 ---
 

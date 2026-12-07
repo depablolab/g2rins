@@ -62,10 +62,22 @@ def _assert_population(statistics, accepted_count, unit_counts):
     for row in statistics["neighborhoods"]:
         centers[row["center_unit"]] += row["occurrence_count"]
     assert centers == unit_counts
-    for collection in ("building_blocks", "neighborhoods", "site_connections"):
+    for collection in (
+        "building_blocks", "neighborhoods", "site_connections",
+        "site_neighbor_probabilities",
+    ):
         for row in statistics[collection]:
             count = row.get("occurrence_count", row.get("endpoint_count"))
-            assert 1 <= row["chain_presence_count"] <= min(accepted_count, count)
+            if "chain_presence_count" in row:
+                assert 1 <= row["chain_presence_count"] <= min(accepted_count, count)
+            else:
+                assert 1 <= row["endpoint_count"] <= row["occupied_endpoint_count"]
+                assert row["probability"] == row["endpoint_count"] / row["occupied_endpoint_count"]
+    for row in statistics["building_blocks"]:
+        assert row["connected_region_count"] >= 1
+        assert row["mean_connected_region_size"] == pytest.approx(
+            row["occurrence_count"] / row["connected_region_count"]
+        )
     probabilities = defaultdict(float)
     for row in statistics["site_connections"]:
         assert row["probability"] == row["endpoint_count"] / row["occupied_endpoint_count"]
