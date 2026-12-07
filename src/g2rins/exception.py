@@ -96,6 +96,28 @@ class GenerationError(G2RINSError):
     pass
 
 
+class WorkerProcessFailure(GenerationError):
+    """A process worker repeatedly died before its chain result was returned."""
+
+    def __init__(self, restart_count, native_state=None):
+        self.restart_count = restart_count
+        self.native_state = native_state
+
+    def __str__(self):
+        detail = ""
+        if self.native_state:
+            detail = (
+                f" Last native state: chain={self.native_state.get('chain_index')},"
+                f" stage={self.native_state.get('native_stage')},"
+                f" atoms={self.native_state.get('atom_count')},"
+                f" bonds={self.native_state.get('bond_count')}."
+            )
+        return (
+            f"The sampling process pool failed after {self.restart_count} restart(s)."
+            f"{detail}"
+        )
+
+
 class UnsupportedBondDescriptor(G2RINSError):
     """A descriptor embedded between atoms cannot identify a single bond site."""
 
@@ -129,6 +151,26 @@ class UnsupportedWildcardGeneration(GenerationError):
             "Parsing and graph export remain supported. "
             f"node_id={self.node_id!r}, unit_id={self.unit_id!r}, unit_text={self.unit_text!r}."
         )
+
+
+class TopologyBudgetExceeded(ValueError, G2RINSError):
+    """Raised when a topology or path-statistics budget is exceeded."""
+
+    def __init__(self, limit_name, limit_value, actual_value=None):
+        self.limit_name = limit_name
+        self.limit_value = limit_value
+        self.actual_value = actual_value
+        super().__init__(limit_name, limit_value, actual_value)
+
+    def __str__(self):
+        summary = (
+            f"Budget exceeded for {self.limit_name!r} "
+            f"(limit={self.limit_value!r}"
+        )
+        if self.actual_value is not None:
+            summary += f", actual={self.actual_value!r}"
+        summary += ")"
+        return summary
 
 
 class InvalidUnitPSmiles(GenerationError):
@@ -257,7 +299,7 @@ class NoExplicitInitiation(ParsingWarning):
 
     def __str__(self) -> str:
         string = f"No explicit initiator defined. The stochastic object {str(self.token)} has an empty left terminal bond connector '[]' and an empty list of initiators."
-        # string += "Repeat units will be used as initiators."
+        string += " If the string declares no initiator anywhere, chains start at repeat units instead."
         return string
 
 
@@ -280,6 +322,25 @@ class EmptyBondConnectorInTerminalBondConnectorList(ParsingError):
         return f"The terminal bond connector list {self.terminal_bond_connectors} of the stochastic object:\n{self.stochastic_object}\nhas empty bonds.\nEmpty bonds in lists of terminal bond connectors with length > 1 are not allowed."
 
 
+class MismatchedBondConnectorLists(ParsingError):
+    """Neighboring bond connector lists pair by position but differ in length."""
+
+    def __init__(self, left_token, right_token, left_count, right_count):
+        Exception.__init__(self, left_token, right_token, left_count, right_count)
+        self.token = left_token
+        self.left_token = left_token
+        self.right_token = right_token
+        self.left_count = left_count
+        self.right_count = right_count
+
+    def __str__(self) -> str:
+        return (
+            f"'{str(self.left_token)}' and '{str(self.right_token)}' meet with {self.left_count} and {self.right_count} bonds. "
+            "A bond connector list and the terminal bond connector list it meets pair entry by entry, in order, so both need the same length; "
+            "a single bond connector meets a single terminal bond connector, and an atom or end group cannot meet a list."
+        )
+
+
 class IncorrectNumberOfBondProbabilities(ParsingError):
     def __init__(self, token, bond_connector, expected_length):
         super().__init__(token)
@@ -298,7 +359,10 @@ class NoInitiationForStochasticObject(ParsingWarning):
         self.partial_graph = partial_graph
 
     def __str__(self):
-        return f"The stochastic object {str(self.token)} cannot generate entry points to start initiations. Check if the left terminal bond connector is meant to be empty or if you have correct end groups that can act as initiators."
+        return (
+            f"The stochastic object {str(self.token)} cannot generate entry points to start initiations. Check if the left terminal bond connector is meant to be empty or if you have correct end groups that can act as initiators. "
+            "If the string declares no initiator anywhere, chains start at repeat units instead."
+        )
 
 
 class NoTerminationForStochasticObject(ParsingWarning):
@@ -315,6 +379,77 @@ class NoTerminationForStochasticObject(ParsingWarning):
 # StochasticObject._generate_partial_graph), so those states are unreachable;
 # a declared entry/exit that generation cannot use is reported by
 # StochasticMissingPath instead.
+
+
+class TerminationDeclarationWarning(G2RINSWarning):
+    """Family of warnings about which declared terminator caps an open site,
+    and about the stochastic object that decides when it fires."""
+
+    def __init__(self, unit_label, unit_text):
+        super().__init__(unit_text)
+        self.unit_label = unit_label
+        self.unit_text = unit_text
+
+    def _site(self):
+        return f"An open site of unit {self.unit_label} '{self.unit_text}'"
+
+
+class ShadowedTerminationDeclaration(TerminationDeclarationWarning):
+    def __init__(self, unit_label, unit_text, terminators, shadowed):
+        super().__init__(unit_label, unit_text)
+        self.terminators = tuple(terminators)
+        self.shadowed = tuple(shadowed)
+
+    def __str__(self):
+        return (
+            f"{self._site()} is reached by terminators declared at more than one level. The declaration nearest "
+            f"the site wins, so {', '.join(self.terminators)} caps it and {', '.join(self.shadowed)} never will. "
+            "List the alternatives in one terminator list, with weights, if the site should draw among them."
+        )
+
+
+class InheritedTermination(TerminationDeclarationWarning):
+    def __init__(self, unit_label, unit_text, terminators, controlling_level):
+        super().__init__(unit_label, unit_text)
+        self.terminators = tuple(terminators)
+        self.controlling_level = controlling_level
+
+    def __str__(self):
+        return (
+            f"{self._site()} has no terminator declared in its own stochastic object, so it is capped by "
+            f"{', '.join(self.terminators)}, declared in the enclosing stochastic object {self.controlling_level}. "
+            "That object decides when the site is capped and carries the cap's molecular weight, which models a "
+            "later step of the generation. Declare a terminator with a matching bond descriptor in the unit's own "
+            "stochastic object to cap the site in the step that grows it."
+        )
+
+
+class ForeignControlledTermination(TerminationDeclarationWarning):
+    def __init__(self, unit_label, unit_text, terminators, declared_level, firing_level):
+        super().__init__(unit_label, unit_text)
+        self.terminators = tuple(terminators)
+        self.declared_level = declared_level
+        self.firing_level = firing_level
+
+    def __str__(self):
+        return (
+            f"{self._site()} is capped by {', '.join(self.terminators)}, declared in its own stochastic object "
+            f"{self.declared_level}, but the site's bond descriptor belongs to the enclosing stochastic object "
+            f"{self.firing_level}, which can still grow through the site after the declaring object has finished. "
+            f"The declared terminator is the one that caps it, but stochastic object {self.firing_level} decides "
+            "when it fires and its molecular weight counts toward that object's target, not toward the declaring "
+            "object's."
+        )
+
+
+class MissingTermination(TerminationDeclarationWarning):
+    def __str__(self):
+        return (
+            f"{self._site()} can hand its growth to another stochastic object, but no terminator with a matching "
+            "bond descriptor is declared at any level that could cap it. A chain whose growth ends there keeps an "
+            "unsatisfied bond. Declare a matching terminator in the unit's own stochastic object or in the "
+            "enclosing one reached through the terminal bond connector path."
+        )
 
 
 class StochasticMissingPath(ParsingWarning):
@@ -358,7 +493,7 @@ class InvalidGenerationSource(G2RINSError):
 
 
 class NoValidGenerationSource(G2RINSError):
-    """Automatic source selection has no candidates in the requested mode."""
+    """Automatic source selection has no candidate with positive weight."""
 
     def __init__(self, use_repeat_units_as_source=False):
         self.use_repeat_units_as_source = bool(use_repeat_units_as_source)
@@ -366,7 +501,33 @@ class NoValidGenerationSource(G2RINSError):
 
     def __str__(self):
         mode = "repeat-unit" if self.use_repeat_units_as_source else "default"
-        return f"No valid automatic generation source is available in {mode} source mode. " "Supply an explicit valid source or revise the G2RINS initiation paths."
+        reason = (
+            " and without a declared initiator no repeat-unit bond connector does either"
+            if not self.use_repeat_units_as_source
+            else ""
+        )
+        return (
+            f"No valid automatic generation source is available in {mode} source mode: no initiation route carries weight{reason}. "
+            "Supply an explicit valid source or revise the G2RINS initiation paths."
+        )
+
+
+class RepeatUnitInitiation(G2RINSWarning):
+    """No initiator is declared: chains start at repeat-unit bond connectors."""
+
+    def __init__(self, g2rins_string, source_units):
+        self.token = g2rins_string
+        self.g2rins_string = g2rins_string
+        self.source_units = tuple(source_units)
+        Warning.__init__(self, g2rins_string, self.source_units)
+
+    def __str__(self):
+        where = f" in {self.g2rins_string!r}" if self.g2rins_string else ""
+        units = ", ".join(str(unit) for unit in self.source_units) or "the repeat units of the stochastic objects that nothing enters"
+        return (
+            f"No initiator is declared{where}: chains start at the bond connectors of {units}, drawn with probability proportional "
+            "to bond-connector weight times molar amount, and grow from every open site of that unit as they would from an initiator."
+        )
 
 
 class PossibleNonRepresentativePolymerChain(G2RINSWarning):

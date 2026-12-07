@@ -250,6 +250,8 @@
     "goldens",
     "ddof",
     "klass",
-    "excinfo"
+    "excinfo",
+    "medoid",
+    "medoids"
   ]
 }

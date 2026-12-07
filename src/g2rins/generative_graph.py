@@ -27,9 +27,14 @@ from .chem_resource import (
 )
 from .exception import (
     DoubleBondSymbolDefinition,
+    ForeignControlledTermination,
     G2RINSWarning,
     IncompatibleBondTypeBondConnector,
     IncompatibleGenerativeGraphSchema,
+    InheritedTermination,
+    MismatchedBondConnectorLists,
+    MissingTermination,
+    ShadowedTerminationDeclaration,
     TooManyStochasticObjects,
     UnsupportedBondDescriptor,
 )
@@ -42,6 +47,9 @@ _STATIC_NAME = "static"
 _EDGE_STOCHASTIC_ID_NAME = "stochastic_id"
 _AROMATIC_NAME = "aromatic"
 _BOND_TYPE_NAME = "bond_type"
+_ATOM_CHIRAL_TOKEN_NAME = "atom_chiral_token"
+_BOND_SYMBOL_RAW_NAME = "bond_symbol_raw"
+_DOUBLE_BOND_STEREO_DEFINED_NAME = "double_bond_stereo_defined"
 _CONNECTOR_PLACEHOLDER_NAME = "is_connector_placeholder"
 _TRANSITION_ROLE_NAME = "transition_role"
 _CHIRAL_NAME = "chiral"
@@ -97,6 +105,42 @@ def is_static_edge(edge_data):
         if attr in edge_data:
             weight += edge_data[attr]
     return not weight > 0
+
+
+def _mark_defined_double_bond_stereochemistry(generative_graph):
+    """Mark double bonds whose written directional context fully defines E/Z."""
+    def directional_token_sets(atom_idx, partner_idx):
+        tokens_by_bond = {}
+
+        def add_token(other_idx, edge_data):
+            if other_idx == partner_idx or edge_data.get(_BOND_TYPE_NAME, 1) != 1:
+                return
+            token = edge_data.get(_BOND_SYMBOL_RAW_NAME)
+            if token in {"/", "\\"}:
+                tokens_by_bond.setdefault(frozenset((atom_idx, other_idx)), set()).add(token)
+
+        for _u_idx, v_idx, _key, edge_data in generative_graph.out_edges(
+            atom_idx, keys=True, data=True
+        ):
+            add_token(v_idx, edge_data)
+        for u_idx, _v_idx, _key, edge_data in generative_graph.in_edges(
+            atom_idx, keys=True, data=True
+        ):
+            add_token(u_idx, edge_data)
+        return tokens_by_bond
+
+    for u_idx, v_idx, edge_data in generative_graph.edges(data=True):
+        if edge_data.get(_BOND_TYPE_NAME, 1) != 2:
+            continue
+        left_tokens = list(directional_token_sets(u_idx, v_idx).values())
+        right_tokens = list(directional_token_sets(v_idx, u_idx).values())
+        is_defined = (
+            len(left_tokens) == 1
+            and len(right_tokens) == 1
+            and all(len(tokens) == 1 for tokens in left_tokens + right_tokens)
+        )
+        if is_defined:
+            edge_data[_DOUBLE_BOND_STEREO_DEFINED_NAME] = True
 
 
 _DERIVED_NODE_FIELDS = ("unit_id", "bond_id")
@@ -560,6 +604,155 @@ def derive_unit_labels(generative_graph, node_sort_key=None):
     return UnitLabels(unit_id=unit_id, bond_id=bond_id, unit_nodes=nodes_by_unit)
 
 
+@dataclass
+class _TerminationResolution:
+    """What :func:`_resolve_termination_levels` decided for one open site."""
+
+    node: object
+    rank: int
+    declared_level: int
+    firing_level: int
+    terminators: tuple
+    shadowed: tuple
+
+
+def _declaration_rank(stochastic_id_tree, level):
+    """How far out the stochastic object that declared a terminator sits: 0
+    when the site's own object declares it, one more per step outward.
+    Levels outside the site's ancestry rank last."""
+    for rank, ancestor in enumerate(stochastic_id_tree):
+        if ancestor != -2 and ancestor == level:
+            return rank
+    return len(stochastic_id_tree)
+
+
+def _resolve_termination_levels(generative_graph):
+    """Decide which declared terminator caps each open site, and which
+    stochastic object fires it.
+
+    Precedence: the declaration nearest the site wins, so a terminator
+    declared in the site's own stochastic object is wired over one reached
+    outward through the terminal bond connector path. The farther edges are
+    removed rather than left to compete in the terminate draw, because a
+    generative graph should carry no edge that can never fire.
+
+    Firing level: a site is capped when the object owning its bond descriptor
+    finishes, which need not be the object that declared the terminator. A
+    site whose descriptor belongs to an enclosing object keeps growing after
+    its own object terminated, so a terminator declared beside it would never
+    fire. The surviving edges are re-stamped to the owning object, which both
+    the terminate pass and the average-cap estimate read, so the same cap is
+    priced and delivered. Runs before weight normalization so the survivors
+    renormalize among themselves.
+    """
+    resolutions = []
+    for node in generative_graph.nodes():
+        stochastic_id_tree = generative_graph.nodes[node]["stochastic_id_tree"]
+        terminations = []
+        growth_levels = set()
+        for _source, target, key, data in generative_graph.out_edges(node, keys=True, data=True):
+            level = data[_EDGE_STOCHASTIC_ID_NAME]
+            if data[_TRANSITION_NAME] > 0 or data[_PROPAGATION_NAME] > 0:
+                growth_levels.add(level)
+            elif data[_TERMINATION_NAME] > 0:
+                terminations.append((_declaration_rank(stochastic_id_tree, level), level, target, key))
+        if not terminations:
+            continue
+
+        kept_rank = min(rank for rank, _level, _target, _key in terminations)
+        kept = [entry for entry in terminations if entry[0] == kept_rank]
+        shadowed = [entry for entry in terminations if entry[0] != kept_rank]
+        for _rank, _level, target, key in shadowed:
+            generative_graph.remove_edge(node, target, key)
+
+        declared_level = kept[0][1]
+        firing_level = declared_level
+        # Only a real stochastic object can fire a cap: an instance is always
+        # registered under a declared object, never under the global level.
+        owning_levels = [level for level in growth_levels if level >= 0]
+        if owning_levels and kept_rank < len(stochastic_id_tree):
+            firing_level = max(owning_levels, key=lambda level: _declaration_rank(stochastic_id_tree, level))
+            for _rank, _level, target, key in kept:
+                generative_graph.edges[node, target, key][_EDGE_STOCHASTIC_ID_NAME] = firing_level
+
+        resolutions.append(
+            _TerminationResolution(
+                node=node,
+                rank=kept_rank,
+                declared_level=declared_level,
+                firing_level=firing_level,
+                terminators=tuple(target for _rank, _level, target, _key in kept),
+                shadowed=tuple(target for _rank, _level, target, _key in shadowed),
+            )
+        )
+    return resolutions
+
+
+def _warn_termination_levels(generative_graph, unit_id_map, unit_g2rins, resolutions):
+    """Report each resolution once per open site: a shadowed declaration, a
+    cap inherited from an enclosing object, a local cap that only an enclosing
+    object can fire, and a site that can hand growth to another object with no
+    terminator reaching it at all."""
+    reported = set()
+
+    def describe(node):
+        label = unit_id_map.get(node, "?")
+        return label, unit_g2rins.get(label, "")
+
+    def terminator_texts(nodes):
+        return sorted({describe(node)[1] for node in nodes})
+
+    def emit(key, warning):
+        if key not in reported:
+            reported.add(key)
+            warnings.warn(warning, stacklevel=1)
+
+    for resolution in resolutions:
+        label, text = describe(resolution.node)
+        terminators = terminator_texts(resolution.terminators)
+        depth = len(generative_graph.nodes[resolution.node]["stochastic_id_tree"])
+        if resolution.shadowed:
+            shadowed = terminator_texts(resolution.shadowed)
+            emit(
+                ("shadowed", label, tuple(terminators), tuple(shadowed)),
+                ShadowedTerminationDeclaration(label, text, terminators, shadowed),
+            )
+        if 0 < resolution.rank < depth:
+            emit(
+                ("inherited", label, tuple(terminators)),
+                InheritedTermination(label, text, terminators, resolution.declared_level),
+            )
+        elif resolution.rank == 0 and resolution.firing_level != resolution.declared_level:
+            emit(
+                ("foreign", label, tuple(terminators)),
+                ForeignControlledTermination(label, text, terminators, resolution.declared_level, resolution.firing_level),
+            )
+
+    capped = {resolution.node for resolution in resolutions}
+    for node in generative_graph.nodes():
+        if node in capped:
+            continue
+        label = unit_id_map.get(node, "")
+        # Only a repeat-unit or linker site whose growth continues at an
+        # ENCLOSING stochastic object's discretion can be left open without a
+        # cap (the edge's level is an ancestor of the site): that object may
+        # stop before growing through it. Everything else is consumed where
+        # it stands — propagation feeds the growth or mirrors it, initiator
+        # sites are the origin of the growth (their capping is a separate
+        # design question), a transition INTO a nested object written in the
+        # unit's own text is realized with the unit, a transition into a
+        # terminator unit is a written endcap, and -1 marks cross-family
+        # arms, whose consumption is decided elsewhere.
+        if not label.startswith(("R", "L")):
+            continue
+        stochastic_id_tree = generative_graph.nodes[node]["stochastic_id_tree"]
+        if any(
+            data[_TRANSITION_NAME] > 0 and data[_EDGE_STOCHASTIC_ID_NAME] >= 0 and data[_EDGE_STOCHASTIC_ID_NAME] in stochastic_id_tree and not unit_id_map.get(target, "").startswith("T")
+            for _source, target, data in generative_graph.out_edges(node, data=True)
+        ):
+            emit(("missing", label), MissingTermination(label, unit_g2rins.get(label, "")))
+
+
 def generative_graph_json_data(generative_graph):
     """
     JSON-serializable dict for a generative graph: a self-describing ``format`` block
@@ -590,12 +783,19 @@ def generative_graph_json_data(generative_graph):
     a source-less legacy dataset with known placeholder semantics, explicitly use
     :func:`mark_legacy_connector_placeholders`.
 
+    Direct Gamma MWD graphs retain their v4 schema and 16-wide distribution
+    arrays in node-link metadata. Inconsistent widths/replicas, unknown
+    versions and retired NB artifacts are rejected before export. No recipe
+    context or chemistry-specific distribution binding is required.
+
     Inactive split-atom placeholders are retained, even when their descriptor
     has no compatible partner. They have no bond_id and are omitted from unit
     pSMILES. The graph and DOT view preserve these encoded connector sites;
     a partnerless descriptor on an unsplit atom needs no extra node. The export
     represents the generative graph, not a contracted molecular structure.
     """
+    from ._mwd_transport import validate_mwd_transport
+    validate_mwd_transport(generative_graph)
     # node_link_data builds fresh top-level node dictionaries. Only those are
     # edited here; _json_safe detaches every nested container before returning.
     data = nx.node_link_data(generative_graph, edges="edges")
@@ -736,6 +936,26 @@ class _PartialGraph:
         return self.g.nodes[idx]
 
 
+def _check_positional_pairing(left_graph, right_half_bonds, right_graph, left_half_bonds, left_token, right_token):
+    """Lists of bond connectors pair by position with the list they meet.
+
+    Members of a bond connector list or of a terminal bond connector list carry
+    a matching index and bond only to the entry with the same index on the
+    other side. When either side of a junction is such a list, both sides must
+    offer the same number of half bonds; otherwise the unmatched entries would
+    never bond and the string would generate silently wrong chains. A side
+    without half bonds (a weight token, an empty right terminal) has nothing
+    to pair; an empty left terminal offers its initiators' half bonds.
+    """
+    if not right_half_bonds or not left_half_bonds:
+        return
+    indexed = any("matching_index" in left_graph.nodes[half_bond.node_id] for half_bond in right_half_bonds) or any(
+        "matching_index" in right_graph.nodes[half_bond.node_id] for half_bond in left_half_bonds
+    )
+    if indexed and len(right_half_bonds) != len(left_half_bonds):
+        raise MismatchedBondConnectorLists(left_token, right_token, len(right_half_bonds), len(left_half_bonds))
+
+
 def _docstring_format(*args, **kwargs):
     def dec(obj):
         obj.__doc__ = obj.__doc__.format(*args, **kwargs)
@@ -825,12 +1045,7 @@ class GraphCreator:
         bc_idx_set = self._bc_idx_set
         list_of_multiple_bonds = {}
         for node in graph.nodes():
-
-            if node not in bc_idx_set:  # Regular atoms
-                # Order-preserving dedup: iterating a SET of (uuid string) node ids
-                # is PYTHONHASHSEED-dependent, and the loop below inserts new nodes
-                # in this order — which must be parse-stable for the generated
-                # graph structure to be reproducible across processes.
+            if node not in bc_idx_set:
                 attached_bc = []
                 for _u, v in graph.out_edges(node):
                     if v in bc_idx_set and v not in attached_bc:
@@ -843,14 +1058,11 @@ class GraphCreator:
                 bc_to_node_edges_data = list(graph.get_edge_data(bc, node).values())
                 self._g.remove_edges_from([(node, bc, k) for k in list(graph[node][bc].keys())])
                 self._g.remove_edges_from([(bc, node, k) for k in list(graph[bc][node].keys())])
-
                 new_node_idx = str(uuid.uuid4())
-
                 self._g.add_node(new_node_idx, **{_CONNECTOR_PLACEHOLDER_NAME: True})
                 self._g.nodes[new_node_idx]["smi_text"] = "[*]"
                 obj = self._create_bracket_atom("[*]")
                 self._g.nodes[new_node_idx]["obj"] = obj
-
                 try:
                     self._g.nodes[new_node_idx]["stochastic_obj"] = graph.nodes[node]["stochastic_obj"]
                 except KeyError:
@@ -859,7 +1071,6 @@ class GraphCreator:
                     self._g.nodes[new_node_idx]["stochastic_id"] = self._stochastic_id_map[id(graph.nodes[node]["stochastic_obj"])]
                 except KeyError:
                     pass
-
                 for attrs in node_to_bc_edges_data:
                     self._g.add_edge(new_node_idx, bc, **deepcopy(attrs))
                 for attrs in bc_to_node_edges_data:
@@ -870,16 +1081,12 @@ class GraphCreator:
     @staticmethod
     def _mark_aromatic_bonds(graph):
         from .atom import Atom
-
-        # Post-process, marking aromatic bonds
         for edge in graph.edges(data=True):
             node_a = graph.nodes()[edge[0]]["obj"]
             node_b = graph.nodes()[edge[1]]["obj"]
             if isinstance(node_a, Atom) and isinstance(node_b, Atom):
-                # Association edges (bond_type ".") between aromatic ions are not aromatic bonds.
                 if node_a.aromatic and node_b.aromatic and edge[2].get(_BOND_TYPE_NAME) != ".":
                     edge[2][_AROMATIC_NAME] = True
-
         return graph
 
     def _duplicate_static_edges(self):
@@ -895,31 +1102,6 @@ class GraphCreator:
                 if not edge_found:
                     self._g.add_edge(v, u, **reversed_d)
 
-    # @staticmethod
-    # def _remove_unnecessary_static_edges(graph):
-    #     init_nodes = {}
-    #     for node, data in graph.nodes(data=True):
-    #         if "init_weight" in data and data["init_weight"] is not None:
-    #             init_nodes[node] = set(nx.bfs_tree(graph, source=node).nodes())
-
-    #     if len(init_nodes) > 0:
-    #         for node in list(graph.nodes()):
-    #             for u, v, k, d in graph.edges(node, keys=True, data=True):
-    #                 if is_static_edge(d):
-    #                     tmp_graph = graph.copy()
-    #                     tmp_graph.remove_edge(u,v,k)
-
-    #                     accept_graph = True
-    #                     for start_node in init_nodes:
-    #                         new_set = set(nx.bfs_tree(tmp_graph, source=start_node).nodes())
-    #                         if new_set != init_nodes[start_node]:
-    #                             accept_graph = False
-    #                             break
-    #                     if accept_graph:
-    #                         print(u,v,k,d)
-    #                         graph = tmp_graph
-    #     return graph
-
     def __str__(self):
         return f"GraphCreator({self.g})"
 
@@ -931,19 +1113,6 @@ class GraphCreator:
         self._validate_bond_descriptor_anchors()
 
         def conditional_traversal(graph, source, stop_condition):
-            """
-            Perform a graph traversal starting from the source node.
-            Stop traversal if a node fulfills the stop_condition and return all nodes where traversal stopped.
-
-            Args:
-                graph (nx.DiGraph): The directed graph.
-                source: The starting node for the traversal.
-                stop_condition (function): A function that takes a node and returns True if traversal should stop.
-
-            Returns:
-                set: A set of nodes where the traversal stopped.
-
-            """
             stopped_nodes = set()
             visited = set()
 
@@ -951,12 +1120,9 @@ class GraphCreator:
                 if node in visited:
                     return
                 visited.add(node)
-
                 if stop_condition(node):
                     stopped_nodes.add(node)
-                    return  # Stop traversal from this node
-
-                # Continue traversal to neighbors
+                    return
                 for neighbor in graph.neighbors(node):
                     dfs(neighbor)
 
@@ -964,7 +1130,6 @@ class GraphCreator:
             return stopped_nodes
 
         graph = self.g.copy()
-
         bc_idx_set = self._bc_idx_set
         outer_self = self
 
@@ -973,17 +1138,13 @@ class GraphCreator:
                 self.graph = graph
                 self.edge_path = edge_path
                 self._stochastic_id_map = outer_self._stochastic_id_map
-
                 node_path: list = []
                 data_path: list = []
-
                 last_node = None
                 have_last = False
-
                 for edge in self.edge_path:
                     data = graph.get_edge_data(*edge)
                     data_path.append(data)
-
                     for node in edge[:2]:
                         if not have_last:
                             node_path.append(node)
@@ -993,7 +1154,6 @@ class GraphCreator:
                             if last_node != node:
                                 node_path.append(node)
                                 last_node = node
-
                 self.node_path = node_path
                 self.data_path = data_path
                 self._weight, self._combined_attr = self.create_combined_attr()
@@ -1028,7 +1188,6 @@ class GraphCreator:
                                 weight *= w
                     else:
                         current_type = _STATIC_NAME
-
                     weight_type_list.append(current_type)
 
                 # The path runs source atom -> bond connectors -> target atom; its first and last edges are the two half bonds.
@@ -1047,10 +1206,8 @@ class GraphCreator:
 
                 last_rank = 0
                 max_rank = 0
-
                 for edge in self.edge_path:
                     u, v = edge[:2]
-
                     if "stochastic_obj" in graph.nodes[u]:
                         if "stochastic_obj" in graph.nodes[v]:
                             if self.graph.nodes[u]["stochastic_obj"].stochastic_parent is not None:
@@ -1071,26 +1228,11 @@ class GraphCreator:
                         #    if termination: rank +=1 ?
                         else:
                             last_rank += 1
-
                     max_rank = max(max_rank, last_rank)
-
                 data["rank"] = [max_rank, last_rank]
-
-                # sto_id = the "managing SO": the SO at max_rank levels up from the source atom's SO.
-                # This is the first unterminated ancestor in a termination cascade, i.e. the SO
-                # whose bond connectors the path traverses at its outermost point and which
-                # therefore decides to create the next repeat unit.
-                # Firing sto_id=X means: "SO X is the first unterminated ancestor — use its transitions."
-                #
-                # Special case — "forced nested" transition (parent -> descendant with no parent BC
-                # on the path): when the source atom descends into a child SO via a SMILES branch
-                # without any of its own SO's bond connectors mediating the bond, the parent has no
-                # stochastic decision to make and the transition is controlled by the highest-order
-                # child SO encountered on the descent (the first BC met after the source).
                 source_node = self.node_path[0]
                 if "stochastic_obj" in graph.nodes[source_node]:
                     source_so_id = self._stochastic_id_map[id(graph.nodes[source_node]["stochastic_obj"])]
-
                     forced_nested_sto_id = None
                     if max_rank == 0 and last_rank < 0:
                         first_descendant_so_id = None
@@ -1106,7 +1248,6 @@ class GraphCreator:
                                 first_descendant_so_id = bc_so_id
                         if not parent_bc_present and first_descendant_so_id is not None:
                             forced_nested_sto_id = first_descendant_so_id
-
                     if forced_nested_sto_id is not None:
                         data["sto_id"] = forced_nested_sto_id
                         data["role"] = int(TransitionRole.FORCED_ENTRY)
@@ -1156,12 +1297,10 @@ class GraphCreator:
                     if last_weight_type != _STATIC_NAME and weight_type != _STATIC_NAME:
                         return 0.0, None
                     last_weight_type = weight_type
-
                 weight_type = _STATIC_NAME
                 for attr in [_PROPAGATION_NAME, _TRANSITION_NAME, _TERMINATION_NAME]:
                     if attr in weight_type_list:
                         weight_type = attr
-
                 if max_rank == 0 and last_rank < 0:
                     zeroth_node = self.node_path[0]
                     first_node = self.node_path[1]
@@ -1169,10 +1308,8 @@ class GraphCreator:
                         if graph.nodes[zeroth_node]["stochastic_id"] == graph.nodes[first_node]["stochastic_id"]:
                             if self.init_weight is None:
                                 weight_type = _PROPAGATION_NAME
-
                 if weight > 0:
                     data[weight_type] = weight
-
                 return weight, data
 
             def __len__(self):
@@ -1202,7 +1339,6 @@ class GraphCreator:
                     and self.contains_bc(bc_idx)
                     and (self.combined_attr is not None)
                     and (self.weight > 0)
-                    # and self.num_stochastic_transitions < 3
                 )
 
             def get_stochastic_transition_path(self):
@@ -1212,10 +1348,8 @@ class GraphCreator:
                         stochastic_id = self.graph.nodes[node]["stochastic_id"]
                     except KeyError:
                         stochastic_id = -1
-
                     if len(stochastic_id_list) == 0 or stochastic_id_list[len(stochastic_id_list) - 1] != stochastic_id:
                         stochastic_id_list += [stochastic_id]
-
                 return stochastic_id_list
 
             @property
@@ -1232,7 +1366,6 @@ class GraphCreator:
             @property
             def init_weight(self):
                 init_weight = None
-                # for node_idx in self.node_path:
                 if len(self.node_path) > 1:
                     node_idx = self.node_path[1]
                     node_init_weight = self.graph.nodes[node_idx].get("init_weight", None)
@@ -1248,27 +1381,44 @@ class GraphCreator:
             def __call__(self, x):
                 return (x not in self.bc_idx_set) and (x != self.in_idx)
 
+        def connector_paths(source, target):
+            """Preserve DFS edge order, pruning paths that can never be valid.
+
+            Valid paths have connector-only interiors and cannot contain two
+            adjacent non-static edges. Enumerating all atom paths first can be
+            exponential for a branched model before either check is applied.
+            """
+            visited = {source}
+            path = []
+
+            def walk(node, previous_nonstatic=False):
+                for u, v, key, data in graph.out_edges(node, keys=True, data=True):
+                    if v in visited or (v != target and v not in bc_idx_set):
+                        continue
+                    nonstatic = any(data.get(attr, 0) > 0 for attr in _NON_STATIC_ATTR)
+                    if previous_nonstatic and nonstatic:
+                        continue
+                    path.append((u, v, key))
+                    if v == target:
+                        yield list(path)
+                    else:
+                        visited.add(v)
+                        yield from walk(v, nonstatic)
+                        visited.remove(v)
+                    path.pop()
+
+            yield from walk(source)
+
         edges_to_add = []
-
-        # Iterating SETS of (uuid string) node ids is PYTHONHASHSEED-dependent;
-        # the loops below build weighted edges in iteration order, which must be
-        # parse-stable so the generated graph is reproducible across processes.
         _graph_node_order = {node: index for index, node in enumerate(graph.nodes())}
-
-        # Add edges jumping over the pairs of bond connectors with correct weights.
-        # The following routine loops over all bond connectors and finds the in_edges that are atoms. Then it finds successor atoms
-        # for those. These successors are then used to find all paths between the initial atom and the successor atoms, and pick only those paths
-        # that are valid considering the criteria built in the BondConnectorPath class.
         for bc_idx in sorted(bc_idx_set, key=_graph_node_order.__getitem__):
             for in_edge in graph.in_edges(bc_idx, data=True):
                 in_idx = in_edge[0]
-                # Only do it for sources of the bond connectors that are not bond connectors themselves. I.e. at the start of a chain.
                 if in_idx not in bc_idx_set:
                     traversal_condition = GraphDecider(bc_idx_set, in_idx)
                     non_bond_connector_successor = conditional_traversal(graph, in_idx, traversal_condition)
                     for target in sorted(non_bond_connector_successor, key=_graph_node_order.__getitem__):
-                        all_paths = list(nx.all_simple_edge_paths(graph, in_idx, target))
-                        for path in all_paths:
+                        for path in connector_paths(in_idx, target):
                             bond_connector_path = BondConnectorPath(path, graph)
                             if bond_connector_path.valid(bc_idx):
                                 data = bond_connector_path.combined_attr
@@ -1276,13 +1426,9 @@ class GraphCreator:
                                 if bond_connector_path.init_weight is not None:
                                     graph.nodes[in_idx]["init_weight"] = bond_connector_path.init_weight
                                 graph.nodes[in_idx]["weight"] = graph.nodes[bc_idx]["obj"].weight
-
-        # The previous approach does not handle self-loops on bond connectors, since they are cycles.
-        # However, these are important and easily addressed manually.
         for bc_idx in sorted(bc_idx_set, key=_graph_node_order.__getitem__):
             in_edges = set(graph.in_edges(bc_idx, keys=True))
             out_edges = set(graph.out_edges(bc_idx, keys=True))
-            # A loop to itself is the intersection
             loop_edges = in_edges.intersection(out_edges)
             for loop_edge in sorted(loop_edges, key=lambda edge: (_graph_node_order[edge[0]], _graph_node_order[edge[1]], edge[2])):
                 for in_u, in_v, in_k, in_data in graph.in_edges(bc_idx, keys=True, data=True):
@@ -1294,26 +1440,19 @@ class GraphCreator:
                                 if bond_connector_path.valid(bc_idx):
                                     data = bond_connector_path.combined_attr
                                     edges_to_add.append((in_u, out_v, data))
-
         for edge in edges_to_add:
             graph.add_edge(edge[0], edge[1], **edge[2])
-        # Remove all bond connectors from the graph.
         graph.remove_nodes_from(bc_idx_set)
-
-        # Normalize transition weights
         for node in graph.nodes():
             total_weight = 0
             for _u, _v, _k, d in graph.out_edges(node, keys=True, data=True):
                 if _TRANSITION_NAME in d:
                     total_weight += d[_TRANSITION_NAME]
-
             if total_weight > 0:
                 for u, v, k, d in graph.out_edges(node, keys=True, data=True):
                     if _TRANSITION_NAME in d:
                         graph.edges[u, v, k][_TRANSITION_NAME] /= total_weight
-
         graph = GraphCreator._mark_aromatic_bonds(graph)
-
         return graph
 
     @_docstring_format(
@@ -1333,8 +1472,7 @@ class GraphCreator:
         smi_bond_mapping=smi_bond_mapping,
     )
     def get_generative_graph(self, include_bond_connectors=False, return_extra_graph_info=False):
-        r"""
-        The generative graph has well defined properties that do not rely on the specifics of this library.
+        """Build the generative graph.
 
         Nodes (Atoms) have the following properties:
 
@@ -1397,10 +1535,21 @@ class GraphCreator:
         internal placeholder; False identifies a user wildcard, which can be
         parsed and exported but cannot be used for ensemble generation. Older
         graphs without zero-number nodes may omit this attribute.
+
+        Legacy distributions retain 12-wide vectors. Models containing direct
+        mwd(Mw, Mn) Gamma number-target-mass distributions use 16-wide vectors
+        and g2rins-distribution-vector/v4; retired NB slots stay empty. No
+        recipe binding or count-led realization is performed. Existing node,
+        connector, edge, ownership and extra-info behavior is unchanged.
         """
+        from .distribution import Mwd, StochasticDistribution
 
-        from .distribution import StochasticDistribution
-
+        graph_with_bond_connectors = self.g.copy()
+        stochastic_objects = {data["stochastic_id"]: data["stochastic_obj"]
+                              for _, data in graph_with_bond_connectors.nodes(data=True)
+                              if "stochastic_obj" in data}
+        has_mwd = any(isinstance(obj.stochastic_generation, Mwd)
+                      for obj in stochastic_objects.values())
         extra_graph_info = {}
         extra_graph_info_reverse = {}
 
@@ -1412,16 +1561,14 @@ class GraphCreator:
         generative_graph = nx.MultiDiGraph()
         generative_graph.graph["g2rins_string"] = self.text
 
-        graph_with_bond_connectors = self.g.copy()
-        MW_distribution_array = [StochasticDistribution.get_empty_serial_vector()] * 10
-
-        for node, data in graph_with_bond_connectors.nodes(data=True):
-            try:
-                stochastic_id = data["stochastic_id"]
-                MW_distribution_vector = data["stochastic_obj"].stochastic_generation.get_serial_vector()
-                MW_distribution_array[stochastic_id] = MW_distribution_vector
-            except KeyError:
-                pass
+        layout = 16 if has_mwd else 12
+        MW_distribution_array = [StochasticDistribution.get_empty_serial_vector(layout=layout)
+                                 for _ in range(_STOCHASTIC_TREE_DEPTH)]
+        for stochastic_id, obj in stochastic_objects.items():
+            MW_distribution_array[stochastic_id] = obj.stochastic_generation.get_serial_vector(layout=layout)
+        if has_mwd:
+            from ._mwd_transport import MWD_SCHEMA
+            generative_graph.graph["molecular_weight_distribution_schema"] = MWD_SCHEMA
 
         # Written degree of each atom: its distinct bond ranks (alternative connectors share one) plus the bracket H count.
         ranks_at_node = defaultdict(set)
@@ -1491,6 +1638,13 @@ class GraphCreator:
                         num_explicit_h = h_count.num
                 except AttributeError:
                     num_explicit_h = -1
+            atom_chiral_token = None
+            try:
+                written_chiral = obj.chiral
+                if written_chiral is not None:
+                    atom_chiral_token = str(written_chiral)
+            except AttributeError:
+                pass
 
             if "stochastic_obj" not in data or data["stochastic_obj"].stochastic_generation is None:
                 stochastic_id = -1
@@ -1527,26 +1681,26 @@ class GraphCreator:
                         current_stochastic_obj = current_stochastic_obj.stochastic_parent
                         depth_idx += 1
 
-            generative_graph.add_node(
-                node,
-                **{
-                    "atomic_num": atomic_num,
-                    _CONNECTOR_PLACEHOLDER_NAME: data.get(_CONNECTOR_PLACEHOLDER_NAME, False),
-                    _AROMATIC_NAME: aromatic,
-                    "charge": charge,
-                    "num_explicit_h": int(num_explicit_h),
-                    _CHIRAL_NAME: chiral,
-                    _ISOTOPE_NAME: isotope,
-                    "molecular_weight_distribution": MW_distribution_array,
-                    "mol_molecular_weight": mol_molecular_weight,
-                    "total_molecular_weight": total_molecular_weight,
-                    "unit_molar_amounts": molar_amount,
-                    "init_weight": float(init_weight),
-                    "gen_weight": float(gen_weight),
-                    "gen_hierarchy": 0,
-                    "stochastic_id_tree": stochastic_id_tree,
-                },
-            )
+            node_attributes = {
+                "atomic_num": atomic_num,
+                _CONNECTOR_PLACEHOLDER_NAME: data.get(_CONNECTOR_PLACEHOLDER_NAME, False),
+                _AROMATIC_NAME: aromatic,
+                "charge": charge,
+                "num_explicit_h": int(num_explicit_h),
+                _CHIRAL_NAME: chiral,
+                _ISOTOPE_NAME: isotope,
+                "molecular_weight_distribution": MW_distribution_array,
+                "mol_molecular_weight": mol_molecular_weight,
+                "total_molecular_weight": total_molecular_weight,
+                "unit_molar_amounts": molar_amount,
+                "init_weight": float(init_weight),
+                "gen_weight": float(gen_weight),
+                "gen_hierarchy": 0,
+                "stochastic_id_tree": stochastic_id_tree,
+            }
+            if atom_chiral_token is not None:
+                node_attributes[_ATOM_CHIRAL_TOKEN_NAME] = atom_chiral_token
+            generative_graph.add_node(node, **node_attributes)
 
         for u, v, _k, d in graph.edges(keys=True, data=True):
 
@@ -1558,7 +1712,10 @@ class GraphCreator:
             d.setdefault(_TRANSITION_ROLE_NAME, int(TransitionRole.NONE))
 
             if _BOND_TYPE_NAME in d:
-                d[_BOND_TYPE_NAME] = smi_bond_mapping.get(str(d[_BOND_TYPE_NAME]), 1)
+                bond_symbol_raw = str(d[_BOND_TYPE_NAME])
+                if bond_symbol_raw in ("/", "\\"):
+                    d[_BOND_SYMBOL_RAW_NAME] = bond_symbol_raw
+                d[_BOND_TYPE_NAME] = smi_bond_mapping.get(bond_symbol_raw, 1)
             else:
                 d[_BOND_TYPE_NAME] = 1
             d.setdefault(_AROMATIC_NAME, False)
@@ -1567,6 +1724,8 @@ class GraphCreator:
             d.setdefault(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])
 
             generative_graph.add_edge(u, v, **d)
+
+        _mark_defined_double_bond_stereochemistry(generative_graph)
 
         if not include_bond_connectors:
             for node in generative_graph.nodes():
@@ -1599,6 +1758,8 @@ class GraphCreator:
                     d.pop("rank", None)
                     d.pop("sto_id", None)
                     d.pop("role", None)
+
+            termination_resolutions = _resolve_termination_levels(generative_graph)
 
         # Set the generation hierarchy of nodes when more than one node can transition from the same SO.
         # First, we set the lowest level of the stochastic tree.
@@ -1705,19 +1866,15 @@ class GraphCreator:
         generative_graph.graph["unit_g2rins"] = unit_g2rins
         generative_graph.graph["unit_node_ids"] = {unit_id: list(nodes) for unit_id, nodes in labels.unit_nodes.items()}
 
+        if not include_bond_connectors:
+            _warn_termination_levels(generative_graph, labels.unit_id, unit_g2rins, termination_resolutions)
+
         if return_extra_graph_info:
             return generative_graph, extra_graph_info
         return generative_graph
 
     def write_generative_graph_json(self, filename):
-        """
-        Write the generative graph (see :meth:`get_generative_graph`) to `filename` as JSON: a
-        self-describing ``format`` block plus the node-link ``graph`` with the
-        derived unit/bond annotations injected (see :func:`generative_graph_json_data`).
-
-        Load the graph back with
-        ``networkx.node_link_graph(json.load(fp)["graph"], edges="edges")``.
-        """
+        """Write the self-describing generative graph JSON."""
         data = generative_graph_json_data(self.get_generative_graph())
         with open(filename, "w") as file_handle:
             json.dump(data, file_handle, indent=2)
@@ -1920,13 +2077,8 @@ class GraphCreator:
         return dot_str
 
     def get_ensemble_creator(self):
-        """Build an ensemble creator from the graph without bond connectors.
-
-        Raises:
-            UnsupportedWildcardGeneration: The input contains a user-written
-                wildcard atom. Parsing and graph export remain supported;
-                generation requires explicit atoms and end groups.
-        """
+        """Create the standard target-mass ensemble sampler."""
         from .ensemble_creator import EnsembleCreator
 
-        return EnsembleCreator(self.get_generative_graph(include_bond_connectors=False))
+        graph = self.get_generative_graph(include_bond_connectors=False)
+        return EnsembleCreator(graph)
