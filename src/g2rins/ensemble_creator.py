@@ -41,6 +41,8 @@ from .exception import (
     PossibleNonRepresentativePolymerChain,
     TooManyDiscardedChains,
     UndershootSnapshotMissed,
+    UnitJunctionValenceError,
+    UnitKekulizationError,
     UnsupportedWildcardGeneration,
     UnvalidatedGenerationSource,
 )
@@ -908,12 +910,11 @@ def _connection_bond_orders(generative_graph):
 
 def _unit_hydrogen_counts(generative_graph, unit_nodes, bond_orders):
     """
-    Sorted ``(atomic_num, hydrogen count)`` pairs of each unit's real atoms,
-    counted from the template as a chain realizes them: the atom's static
-    bonds within the unit (each once, whichever directions the template
-    stores), the sampler's aromatic increment, and one bond per connection
-    site at its junction order in ``bond_orders``. A split atom's sites sit on
-    its placeholders; an inactive placeholder has no order and adds nothing.
+    Sorted ``(atomic_num, hydrogen count)`` pairs for each unit's real atoms.
+    Count each static bond once, include the aromatic valence increment, and
+    use the pSMILES order in ``bond_orders`` for each connection site. The
+    placeholders of a split atom carry its connection sites. Inactive
+    placeholders contribute no bond order.
     """
     node_data = generative_graph.nodes
     hydrogen_counts = {}
@@ -926,7 +927,7 @@ def _unit_hydrogen_counts(generative_graph, unit_nodes, bond_orders):
             if u == v or u not in valence or v not in valence or pair in bonded_pairs or not is_static_edge(data):
                 continue
             bonded_pairs.add(pair)
-            # RDKit gives the aromatic flag precedence over a written '='.
+            # convert_bond_type in nx_rdkit_mol checks the aromatic flag before the written bond order.
             # Count the sigma bond here and the pi contribution below.
             aromatic = data.get(_AROMATIC_NAME, False)
             order = 1 if aromatic else data.get(_BOND_TYPE_NAME, 1)
@@ -4031,7 +4032,7 @@ class EnsembleCreator:
 
     @staticmethod
     def _validate_unit_psmiles_mol(unit_id, star_mol, expected_maps, expected_real_atom_count, expected_hydrogen_counts):
-        """Check mapped-star IDs and degrees, the template's real-atom count and each real atom's element and hydrogen count."""
+        """Check star IDs and degrees, the real-atom count, and the unit's sorted (element, hydrogen count) pairs against the template."""
         dummy_atoms = [atom for atom in star_mol.GetAtoms() if atom.GetAtomicNum() == 0]
         actual_maps = sorted(atom.GetAtomMapNum() for atom in dummy_atoms)
         invalid_dummy_degrees = tuple((atom.GetIdx(), atom.GetAtomMapNum(), atom.GetDegree()) for atom in dummy_atoms if atom.GetDegree() != 1)
@@ -4319,11 +4320,21 @@ class EnsembleCreator:
 
         canonical_units = {}
         for unit_graph, count in units.items():
-            # Unit fragments have dangling inter-unit valences: kekulize=False
-            # (an aromatic ring at a connection point can't be kekulized in
-            # isolation).
-            star_mol = mol_graph_to_rdkit_mol(self._unit_graph_with_stars(unit_graph, origin_bond_id, origin_bond_order), kekulize=False)
             unit_id = origin_unit_id[next(iter(unit_graph.nodes(data=True)))[1]["origin_idx"]]
+            unit_text = unit_g2rins.get(unit_id, "")
+            try:
+                star_mol = mol_graph_to_rdkit_mol(self._unit_graph_with_stars(unit_graph, origin_bond_id, origin_bond_order), kekulize=False)
+                if any(atom.GetIsAromatic() for atom in star_mol.GetAtoms()):
+                    # Kekulize mutates bond orders. Preserve the aromatic molecule used for pSMILES export.
+                    Chem.Kekulize(Chem.Mol(star_mol), clearAromaticFlags=True)
+            except Chem.AtomValenceException as error:
+                # A star at its junction order gives the atom every bond it has
+                # in the chains, so this is the template's valence error, seen
+                # on the unit that carries it.
+                site_bond_orders = sorted((labels.bond_id[node], connection_bond_orders[node]) for node in labels.unit_nodes[unit_id] if node in labels.bond_id and node in connection_bond_orders)
+                raise UnitJunctionValenceError(unit_id, unit_text, site_bond_orders, error) from error
+            except (Chem.KekulizeException, Chem.AtomKekulizeException) as error:
+                raise UnitKekulizationError(unit_id, unit_text, error) from error
             self._validate_unit_psmiles_mol(
                 unit_id,
                 star_mol,
@@ -4333,7 +4344,7 @@ class EnsembleCreator:
             )
             canonical_units[unit_id] = {
                 "psmiles": rdkit_mol_to_smiles(star_mol),
-                "g2rins": unit_g2rins.get(unit_id, ""),
+                "g2rins": unit_text,
                 "subgraph": unit_subgraphs[unit_id],
                 "count": count,
             }

@@ -6,8 +6,10 @@ Notable, user-visible changes to G²RINS. The format is based on [Keep a Changel
 
 ### Fixed
 
-- Unit pSMILES stars keep the bond order of their connection, as sequence stubs already do. Every star was single-bonded, so a connection written with `=` or `#` gave the unit hydrogens that no chain has: `[<]=CC=[>]` rendered as `C(C[*:2])[*:1]` (two CH2 groups) although its chains are polyenes. Stars, including split-atom placeholders, now bond at the order of their site's junctions, so that unit renders as `[*:1]=CC=[*:2]` and `C#[>]` as `C#[*:1]`. A connector written without a bond symbol whose partners bond at different orders keeps a single bond. Star bonds stay non-aromatic, so aromatic ring-to-ring junctions render as before.
-- Unit pSMILES export now also validates each real atom's element and hydrogen count against the template.
+- Unit pSMILES stars keep the bond order of their connection. Every star was single-bonded, so a connection written with `=` or `#` gave the unit hydrogens that no chain has: `[<]=CC=[>]` rendered as `C(C[*:2])[*:1]` (two CH2 groups) although its chains are polyenes. Stars, including split-atom placeholders, now bond at the order of their site's junctions, so that unit renders as `[*:1]=CC=[*:2]` and `C#[>]` as `C#[*:1]`. A connector written without a bond symbol whose partners bond at different orders keeps a single bond. Star bonds stay non-aromatic, so aromatic ring-to-ring junctions render as before.
+- Unit pSMILES rendering wraps RDKit's `AtomValenceException` as `UnitJunctionValenceError` and reports the unit ID, its G²RINS text, and the bond order at each connection site. A tert-butyl end group written `CC(C)(C)=[>]` triggers this error with `ensemble_info=True` and the default `mol_graph` output. With `output_format="smiles"`, RDKit can raise an error earlier while converting the sampled chain.
+- Before exporting an aromatic unit pSMILES, G²RINS checks that RDKit can kekulize a copy with its connection stars attached. A phenyl end group joined to a PPV chain by a double bond now raises `UnitKekulizationError` with the unit ID, its source text, and RDKit's reason.
+- Unit pSMILES export now also compares the sorted `(element, hydrogen count)` pairs for each unit's real atoms against the template.
 
 ## [1.1.0] - 2026-10-05
 

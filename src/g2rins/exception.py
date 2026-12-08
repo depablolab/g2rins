@@ -131,11 +131,48 @@ class UnsupportedWildcardGeneration(GenerationError):
         )
 
 
+class UnitJunctionValenceError(GenerationError):
+    """RDKit reported an atom valence error while rendering a unit's pSMILES.
+
+    ``site_bond_orders`` holds one ``(bond_id, bond order)`` pair per
+    connection site of the unit, and ``detail`` is RDKit's message, whose atom
+    index counts the atoms of the rendered unit.
+    """
+
+    def __init__(self, unit_id, unit_text, site_bond_orders, detail):
+        self.unit_id = unit_id
+        self.unit_text = str(unit_text)
+        self.site_bond_orders = tuple((int(bond_id), int(order)) for bond_id, order in site_bond_orders)
+        self.detail = str(detail)
+        super().__init__(self.unit_id, self.unit_text, self.site_bond_orders, self.detail)
+
+    def __str__(self):
+        sites = ", ".join(f"site {bond_id} at bond order {order}" for bond_id, order in self.site_bond_orders)
+        return (
+            f"Unit {self.unit_id} ({self.unit_text!r}) has an atom with more bonds than its valence allows "
+            f"when its connection sites bond as they do in the chains: {sites}. RDKit reports: {self.detail} "
+            "Check the bond symbols written on this unit's bond connectors and on the bond connectors they bond to."
+        )
+
+
+class UnitKekulizationError(GenerationError):
+    """RDKit could not assign bond orders to the aromatic system in a unit pSMILES."""
+
+    def __init__(self, unit_id, unit_text, detail):
+        self.unit_id = unit_id
+        self.unit_text = str(unit_text)
+        self.detail = str(detail)
+        super().__init__(self.unit_id, self.unit_text, self.detail)
+
+    def __str__(self):
+        return f"RDKit could not kekulize unit {self.unit_id} ({self.unit_text!r}). {self.detail}"
+
+
 class InvalidUnitPSmiles(GenerationError):
     """The generated unit pSMILES violates its template-derived contract.
 
-    Hydrogen counts are sorted ``(atomic_num, hydrogen count)`` pairs, one per
-    real atom.
+    Unit validation reports hydrogen counts as sorted ``(atomic_num, hydrogen count)``
+    pairs for the unit's real atoms. Both hydrogen-count diagnostics default to empty tuples.
     """
 
     def __init__(
@@ -146,8 +183,8 @@ class InvalidUnitPSmiles(GenerationError):
         invalid_dummy_degrees,
         expected_real_atom_count,
         actual_real_atom_count,
-        expected_hydrogen_counts,
-        actual_hydrogen_counts,
+        expected_hydrogen_counts=(),
+        actual_hydrogen_counts=(),
     ):
         self.unit_id = unit_id
         self.expected_maps = tuple(expected_maps)

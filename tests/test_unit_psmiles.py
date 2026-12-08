@@ -14,7 +14,12 @@ from rdkit import Chem
 
 import g2rins
 from g2rins.ensemble_creator import EnsembleCreator, _connection_bond_orders
-from g2rins.exception import InvalidUnitPSmiles, NoValidGenerationSource
+from g2rins.exception import (
+    InvalidUnitPSmiles,
+    NoValidGenerationSource,
+    UnitJunctionValenceError,
+    UnitKekulizationError,
+)
 from g2rins.nx_rdkit_mol import mol_graph_to_rdkit_mol
 
 PEI = "{[] [<]CCN([>])[>]; [<][H]; O[>], [<][H] []}|poisson(200)|"
@@ -35,7 +40,19 @@ POLYPHENYLENE = "{[] [<]c1ccc([>])cc1; [H][>]; [<][H] []}|gauss(600, 60)|"
 # The undecorated [<] meets the hydrogen initiator with a single bond and the
 # preceding unit's =[>] with a double bond.
 MIXED_JUNCTION_ORDERS = "{[] [<]CC=[>]; [H][>]; [<]=C []}|gauss(300, 30)|"
+# Real polymers written with the unit cut on a backbone double bond:
+# tert-butyl-capped polyenes, the polyazomethine of terephthalaldehyde and
+# p-phenylenediamine with aldehyde ends, and poly(p-phenylene vinylene) with
+# the vinyl ends that metathesis of 1,4-divinylbenzene leaves.
+CAPPED_POLYENE = "{[] [<]=CC=[>]; CC(C)(C)C=[>]; [<]=CC(C)(C)C []}|gauss(300, 30)|"
+POLYAZOMETHINE = "{[] [<]=Cc1ccc(C=Nc2ccc(N=[>])cc2)cc1; O=[>]; [<]=Cc1ccc(C=O)cc1 []}|gauss(1500, 150)|"
+PPV = "{[] [<]=Cc1ccc(C=[>])cc1; C=[>]; [<]=C []}|gauss(1000, 100)|"
+# A typo of CAPPED_POLYENE: '=' on the quaternary carbon, which then has five bonds.
+CAPPED_POLYENE_TYPO = "{[] [<]=CC=[>]; CC(C)(C)=[>]; [<]=C(C)(C)C []}|gauss(300, 30)|"
 JUNCTION_ORDER_CASES = [
+    pytest.param(CAPPED_POLYENE, {"I0": "CC(C)(C)C=[*:1]", "R0": "[*:1]=CC=[*:2]", "T0": "[*:1]=CC(C)(C)C"}, id="tert-butyl-capped-polyene"),
+    pytest.param(POLYAZOMETHINE, {"I0": "O=[*:1]", "R0": "[*:1]=Cc1ccc(C=Nc2ccc(N=[*:2])cc2)cc1", "T0": "[*:1]=Cc1ccc(C=O)cc1"}, id="polyazomethine"),
+    pytest.param(PPV, {"I0": "C=[*:1]", "R0": "[*:1]=Cc1ccc(C=[*:2])cc1", "T0": "[*:1]=C"}, id="poly-phenylene-vinylene"),
     pytest.param(POLYENE, {"I0": "C=[*:1]", "R0": "[*:1]=CC=[*:2]", "T0": "[*:1]=C"}, id="double"),
     pytest.param(POLYYNE, {"I0": "C#[*:1]", "R0": "[*:1]#CC#[*:2]", "T0": "[*:1]#C"}, id="triple"),
     pytest.param(BRANCHED_POLYENE, {"I0": "C=[*:1]", "R0": "[*:1]=CC([*:2])=[*:3]", "T0": "[*:1]=C", "T1": "[*:1]C"}, id="double-on-split-atom"),
@@ -151,6 +168,54 @@ def test_unit_psmiles_star_stays_single_where_junction_orders_differ():
     # SMILES default while =[>] keeps its double bond.
     assert _canonical(result.units["R0"]["psmiles"]) == _canonical("[*:1]CC=[*:2]")
     _assert_public_unit_contract(creator, result)
+
+
+@pytest.mark.parametrize("output_format", ["mol_graph", "smiles"])
+def test_over_valent_junction_names_its_unit(output_format):
+    creator = _make_creator(CAPPED_POLYENE_TYPO)
+    if output_format == "smiles":
+        # The chains themselves cannot be written; that error comes first.
+        with pytest.raises(Chem.AtomValenceException):
+            creator.create_ensemble(2, output_format="smiles", ensemble_info=True, seed=0)
+        return
+    # Without unit records the molecule graphs are returned as before.
+    assert len(creator.create_ensemble(2, seed=0)) == 2
+    with pytest.raises(UnitJunctionValenceError) as caught:
+        creator.create_ensemble(2, ensemble_info=True, seed=0)
+    error = caught.value
+    assert (error.unit_id, error.unit_text, error.site_bond_orders) in {("I0", "CC(C)(C)=[>]", ((1, 2),)), ("T0", "[<]=C(C)(C)C", ((1, 2),))}
+    assert isinstance(error.__cause__, Chem.AtomValenceException)
+    assert error.unit_id in str(error) and repr(error.unit_text) in str(error) and "site 1 at bond order 2" in str(error)
+    restored = pickle.loads(pickle.dumps(error))
+    assert restored.args == error.args and str(restored) == str(error)
+
+
+@pytest.mark.parametrize(
+    ("initiator", "terminator"),
+    [("c1ccccc1[>]", "[<]c1ccccc1"), ("c1ccccc1=[>]", "[<]=c1ccccc1")],
+    ids=["implicit-cap-bond", "explicit-cap-double-bond"],
+)
+def test_ppv_phenyl_cap_reports_unit_kekulization_error(initiator, terminator):
+    text = f"{{[] [<]=Cc1ccc(C=[>])cc1; {initiator}; {terminator} []}}|gauss(1000, 100)|"
+
+    with pytest.raises(UnitKekulizationError) as caught:
+        _create_one(text)
+
+    error = caught.value
+    assert (error.unit_id, error.unit_text) in {("I0", initiator), ("T0", terminator)}
+    assert type(error.unit_text) is str and type(error.detail) is str
+    assert isinstance(error.__cause__, Chem.KekulizeException)
+    assert error.detail and error.detail == str(error.__cause__)
+    assert all(part in str(error) for part in (error.unit_id, error.unit_text, error.detail))
+    restored = pickle.loads(pickle.dumps(error))
+    assert isinstance(restored, UnitKekulizationError)
+    assert restored.args == error.args and vars(restored) == vars(error) and str(restored) == str(error)
+
+
+def test_pyridone_unit_keeps_its_aromatic_ring_and_carbonyl():
+    text = "{[] [<]c1cc([>])c(=O)[nH]c1; C[>]; [<]C []}|gauss(400, 40)|"
+    result = _create_one(text)
+    assert result.units["R0"]["psmiles"] == _canonical("[*:1]c1cc([*:2])c(=O)[nH]c1")
 
 
 def test_unit_validator_rejects_stars_that_drop_the_junction_order(monkeypatch):
@@ -280,6 +345,34 @@ def test_converted_sequence_units_have_degree_one_dummies(output_format):
 def test_unit_psmiles_validator_accepts_the_reference_structure(smiles, expected_maps, expected_hydrogen_counts):
     mol = Chem.MolFromSmiles(smiles)
     EnsembleCreator._validate_unit_psmiles_mol("R0", mol, expected_maps, len(expected_hydrogen_counts), expected_hydrogen_counts)
+
+
+def test_invalid_unit_psmiles_accepts_six_arguments():
+    args = ("R0", (1, 2), (1,), ((3, 0, 2),), 4, 3)
+    error = InvalidUnitPSmiles(*args)
+
+    assert error.args[:6] == args
+    assert error.expected_hydrogen_counts == ()
+    assert error.actual_hydrogen_counts == ()
+
+
+def test_invalid_unit_psmiles_loads_v1_1_0_pickle():
+    # Produced with pickle protocol 4 by the v1.1.0 exception class.
+    legacy_pickle = (
+        b"\x80\x04\x95\xd2\x00\x00\x00\x00\x00\x00\x00\x8c\x10g2rins.exception\x94\x8c\x12InvalidUnitPSmiles"
+        b"\x94\x93\x94(\x8c\x02R0\x94K\x01K\x02\x86\x94K\x01\x85\x94K\x03K\x00K\x02\x87\x94\x85\x94K\x04K\x03t\x94R\x94}\x94(\x8c\x07unit_id\x94"
+        b"h\x03\x8c\rexpected_maps\x94h\x04\x8c\x0b"
+        b"actual_maps\x94h\x05\x8c\x15invalid_dummy_degrees\x94h\x07\x8c\x18"
+        b"expected_real_atom_count\x94K\x04\x8c\x16actual_real_atom_count\x94K\x03ub."
+    )
+
+    restored = pickle.loads(legacy_pickle)
+    expected = InvalidUnitPSmiles("R0", (1, 2), (1,), ((3, 0, 2),), 4, 3)
+
+    assert isinstance(restored, InvalidUnitPSmiles)
+    assert restored.args == expected.args
+    assert vars(restored) == vars(expected)
+    assert str(restored) == str(expected)
 
 
 @pytest.mark.parametrize("copy_method", ["pickle", "deepcopy"])
