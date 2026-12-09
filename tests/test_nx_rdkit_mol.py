@@ -75,3 +75,36 @@ def test_mol_graph_to_smiles_huge_chain():
     n_atoms = 5000
     graph = _linear_carbon_graph(n_atoms)
     assert mol_graph_to_smiles(graph) == "C" * n_atoms
+
+
+@pytest.mark.parametrize(
+    ("neighbor", "atomic_num", "isotope", "listed", "message"),
+    [
+        ("implicit", 9, 0, ["implicit", None, None, None], "marker of a virtual ligand"),
+        ("D", 1, 2, [None, None, None, None], "Ambiguous hydrogen positions"),
+        ("F", 9, 0, ["Cl", None, None, None], "not among its chiral_neighbors"),
+    ],
+)
+def test_invalid_chiral_neighbor_reference(neighbor, atomic_num, isotope, listed, message):
+    graph = nx.Graph()
+    graph.add_node("centre", atomic_num=6, aromatic=False, charge=0, chiral=1, chiral_neighbors=listed)
+    graph.add_node(neighbor, atomic_num=atomic_num, isotope=isotope, aromatic=False, charge=0)
+    graph.add_edge("centre", neighbor, aromatic=False, bond_type=1)
+    with pytest.raises(ValueError, match=message):
+        mol_graph_to_rdkit_mol(graph)
+
+
+def test_two_bonded_neighbors_with_the_same_stereo_name():
+    graph = _linear_carbon_graph(3)
+    graph.nodes[1].update(chiral=1, chiral_neighbors=[(0, 0), None, None, None])
+    for neighbor in (0, 2):
+        graph.nodes[neighbor].update(unit_index=0, unit_atom=0)
+    with pytest.raises(ValueError, match="bonded to two atoms named"):
+        mol_graph_to_rdkit_mol(graph)
+
+
+def test_cis_trans_reference_must_name_an_end_of_the_bond():
+    graph = _linear_carbon_graph(3)
+    graph.edges[0, 1].update(cis_trans_mark=1, cis_trans_from=2)
+    with pytest.raises(ValueError, match="not an end of that bond"):
+        mol_graph_to_rdkit_mol(graph)

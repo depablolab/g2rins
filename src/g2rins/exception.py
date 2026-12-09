@@ -658,13 +658,26 @@ class InvalidChiralityOrder(ParsingError):
 
 
 class InconsistentChiralityClass(ParsingError):
-    def __init__(self, token, atom_text, degree):
-        super().__init__(token)
+    def __init__(self, token, atom_text, degree, unit_text=""):
+        Exception.__init__(self, token, atom_text, degree, unit_text)
+        self.token = token
         self.atom_text = atom_text
         self.degree = degree
+        self.unit_text = unit_text
 
     def __str__(self):
-        return f"Cannot generate {self.token} on {self.atom_text} with written degree {self.degree}. Polymer atom stereochemistry supports tetrahedral @, @@, @TH1 and @TH2 with three or four written neighbors."
+        location = f" in unit {self.unit_text!r}" if self.unit_text else ""
+        token = str(self.token)
+        if token not in ("@", "@@") and not token.startswith("@TH"):
+            # Another class: the number of neighbors is not what is wrong.
+            return (
+                f"Cannot generate {self.token} on {self.atom_text}{location}: polymer atom stereochemistry supports tetrahedral @, @@, @TH1 and @TH2 only. "
+                "Remove the mark to generate the atom without a specified geometry."
+            )
+        return (
+            f"Cannot generate {self.token} on {self.atom_text}{location} with written degree {self.degree}. "
+            "Tetrahedral @, @@, @TH1 and @TH2 need four ligand positions, including any bracket hydrogen or lone pair."
+        )
 
 
 class ChiralityNotApplied(G2RINSWarning):

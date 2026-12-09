@@ -25,6 +25,7 @@ from g2rins.exception import (
     InconsistentChiralityClass,
     UnknownIsotopeMass,
     UnsupportedChiralConnectorPosition,
+    UnsupportedChiralLonePairPosition,
 )
 
 LEFT_CONNECTOR = re.compile(r"\[<[^\]]*\]")
@@ -843,8 +844,13 @@ def test_phosphorus_with_a_hydrogen_and_a_lone_pair_keeps_its_configuration_at_t
 
 def test_mark_on_a_carbon_with_two_neighbors_and_two_hydrogens_is_refused():
     """A typo, not a polymer: polypropylene written without its methyl leaves a CH2 with a mark."""
-    with pytest.raises(IncompatibleGenerativeGraphSchema, match="two when it binds one hydrogen and holds a lone pair"):
-        _sample("{[] [<]C[C@H][>]; [H][>]; [<][H] []}|uniform(400,440)|")
+    unit = "[<]C[C@H][>]"
+    with pytest.raises(lark.exceptions.VisitError) as caught:
+        g2rins.G2rins.make(f"{{[] {unit}; [H][>]; [<][H] []}}|uniform(400,440)|")
+    error = caught.value.orig_exc
+    assert isinstance(error, InconsistentChiralityClass)
+    assert error.atom_text == "[C@H]"
+    assert error.unit_text == unit and unit in str(error)
 
 
 def test_explicit_hydrogen_added_to_a_stereocentre_keeps_the_isomer():
@@ -998,6 +1004,37 @@ def test_non_tetrahedral_marks_are_refused_in_polymer_generation(mark):
     with pytest.raises(lark.exceptions.VisitError) as caught:
         _graph(_chain([unit], 400))
     assert isinstance(caught.value.orig_exc, InconsistentChiralityClass)
+
+
+@pytest.mark.parametrize("mark", ["@SP1", "@SP2", "@SP3"])
+def test_square_planar_mark_can_be_removed_to_generate_unspecified_geometry(mark):
+    text = f"Cl[Pt{mark}](Cl)(N)N"
+    with pytest.raises(InconsistentChiralityClass) as caught:
+        _graph(text)
+    assert caught.value.unit_text == text
+    # Four neighbors are written: the message names the unsupported class, not the degree.
+    assert "supports tetrahedral" in str(caught.value) and "written degree" not in str(caught.value)
+    Chem = pytest.importorskip("rdkit.Chem")
+    unmarked = text.replace(mark, "")
+    assert _canonical(_sample(unmarked)) == Chem.MolToSmiles(Chem.MolFromSmiles(unmarked))
+
+
+def test_leading_lone_pair_reports_atom_and_unit():
+    text = "[S@](C)(=O)CC"
+    with pytest.raises(UnsupportedChiralLonePairPosition) as caught:
+        _graph(text)
+    assert caught.value.atom_text == "[S@]"
+    assert caught.value.unit_text == text
+    Chem = pytest.importorskip("rdkit.Chem")
+    assert _canonical(_sample("C[S@](=O)CC")) == Chem.MolToSmiles(Chem.MolFromSmiles(text))
+
+
+def test_too_few_ligands_in_a_caller_built_template():
+    graph = _graph("CCC")
+    centre = next(node for node in graph if len(set(graph.neighbors(node))) == 2)
+    graph.nodes[centre].update(chiral=1, chiral_unpaired_ranks=[])
+    with pytest.raises(IncompatibleGenerativeGraphSchema, match="two when it binds one hydrogen and holds a lone pair"):
+        g2rins.EnsembleCreator(graph)
 
 
 def test_explicit_hydrogen_on_a_fragment_stereocentre_keeps_the_isomer():

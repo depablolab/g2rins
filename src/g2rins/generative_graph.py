@@ -30,6 +30,7 @@ from .exception import (
     G2RINSWarning,
     IncompatibleBondTypeBondConnector,
     IncompatibleGenerativeGraphSchema,
+    InconsistentChiralityClass,
     TooManyStochasticObjects,
     UnsupportedBondDescriptor,
     UnsupportedChiralConnectorPosition,
@@ -1483,6 +1484,7 @@ class GraphCreator:
                     ranks[u].add(d[_CHIRAL_NEIGHBOR_RANK_NAME][0])
                     ranks[v].add(d[_CHIRAL_NEIGHBOR_RANK_NAME][1])
 
+        lone_pair_candidates = []
         for node, data in graph.nodes(data=True):
             obj = data["obj"]
             try:
@@ -1521,7 +1523,15 @@ class GraphCreator:
             if chiral_spec is not None:
                 h_count = getattr(obj, "h_count", None)
                 bracket_h = h_count.num if h_count is not None else 0
-                chiral = chiral_spec.code(len(ranks_at_node[node]) + bracket_h, str(obj))
+                unit_text = data.get("token_text", self.text)
+                degree = len(ranks_at_node[node]) + bracket_h
+                chiral = chiral_spec.code(degree, str(obj), unit_text)
+                if len(ranks_at_node[node]) < 3:
+                    # Two bonds and one bracket H can describe a secondary phosphine.
+                    # Check the valence once the graph carries numeric bond orders.
+                    if bracket_h != 1:
+                        raise InconsistentChiralityClass(str(chiral_spec), str(obj), degree, unit_text)
+                    lone_pair_candidates.append((node, chiral_spec, obj, degree, unit_text))
                 # Three neighbors and no bracket H: a lone pair. With nothing written before the atom, its place is
                 # read differently (RDKit puts it after the bonds, a bracket H would come first): refused.
                 if chiral in (1, 2) and len(ranks_at_node[node]) == 3 and bracket_h == 0 and 0 not in ranks_at_node[node]:
@@ -1633,6 +1643,13 @@ class GraphCreator:
             d.setdefault(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])
 
             generative_graph.add_edge(u, v, **d)
+
+        if lone_pair_candidates:
+            from .ensemble_creator import _holds_hydrogen_and_lone_pair
+
+            for node, mark, atom, degree, unit_text in lone_pair_candidates:
+                if not _holds_hydrogen_and_lone_pair(generative_graph, node):
+                    raise InconsistentChiralityClass(str(mark), str(atom), degree, unit_text)
 
         if not include_bond_connectors:
             for node in generative_graph.nodes():

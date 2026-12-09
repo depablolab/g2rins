@@ -9,7 +9,6 @@ import multiprocessing.spawn
 import os
 import pickle
 import warnings
-import weakref
 from collections import Counter, OrderedDict, deque
 from collections.abc import Collection, Iterable, Sequence
 from contextlib import contextmanager
@@ -877,20 +876,6 @@ _CHIRAL_SLOT_NAME = "chiral_slot"
 _REALIZED_PARTNER_NAME = "realized_partner"
 
 
-_UNIT_ATOM_OF_NODE = weakref.WeakKeyDictionary()
-
-
-def _unit_atom_of_node(generative_graph):
-    """Template node -> its position in its unit, in the order derive_unit_labels lists the unit. Kept per graph."""
-    try:
-        return _UNIT_ATOM_OF_NODE[generative_graph]
-    except KeyError:
-        labels = derive_unit_labels(generative_graph)
-        positions = {node: index for nodes in labels.unit_nodes.values() for index, node in enumerate(nodes)}
-        _UNIT_ATOM_OF_NODE[generative_graph] = positions
-        return positions
-
-
 def _holds_hydrogen_and_lone_pair(generative_graph, node):
     """
     True for an atom with two written neighbors that binds exactly one hydrogen when both are bonded.
@@ -1412,16 +1397,16 @@ class _PartialAtomGraph:
     def add_static_sub_graph(self, source, sto_atom_id, rng):
         atom_key_to_gen_key = {}
         gen_key_to_atom_key = {}
-        # The atom's place in its unit comes from the template node itself: origin_idx is the string form of the node
-        # key, and two keys can share one (the integer 1 and the string "1").
-        unit_atom = _unit_atom_of_node(self.generative_graph)
 
         def add_node(node_idx):
             template_atom = self.generative_graph.nodes[node_idx]
             data = self.gen_node_attr_to_atom_attr(template_atom)
             if self.collect_info and _CONNECTOR_MARK_NAME in template_atom:
                 data[_CONNECTOR_MARK_NAME] = template_atom[_CONNECTOR_MARK_NAME]
-            self.atom_graph.add_node(self._atom_id, **(data | {"origin_idx": str(node_idx), _UNIT_INDEX_NAME: 0, _UNIT_ATOM_NAME: unit_atom[node_idx]}))
+            # The integer key 1 and the string key "1" have the same origin_idx.
+            # Read the position using the original key.
+            unit_atom = self.static_graph.nodes[node_idx][_UNIT_ATOM_NAME]
+            self.atom_graph.add_node(self._atom_id, **(data | {"origin_idx": str(node_idx), _UNIT_INDEX_NAME: 0, _UNIT_ATOM_NAME: unit_atom}))
             atom_key_to_gen_key[self._atom_id] = node_idx
             gen_key_to_atom_key[node_idx] = self._atom_id
             half_bond = _HalfAtomBond(
@@ -2775,6 +2760,13 @@ class EnsembleCreator:
         static_components = tuple(frozenset(component) for component in nx.connected_components(self._static_graph.to_undirected(as_view=True)))
         self._static_components = static_components
         self._node_to_static_component = {node: component_id for component_id, component in enumerate(static_components) for node in component}
+        # derive_unit_labels orders each component's atoms by template insertion order.
+        # Store that position on the private static graph shared by all samples.
+        unit_sizes = [0] * len(static_components)
+        for node, data in self._static_graph.nodes(data=True):
+            component = self._node_to_static_component[node]
+            data[_UNIT_ATOM_NAME] = unit_sizes[component]
+            unit_sizes[component] += 1
         self._statically_empty_nested_mw_sto_gen_ids = self._find_statically_empty_nested_mw_sto_gen_ids()
         if self._static_proof_supported:
             (

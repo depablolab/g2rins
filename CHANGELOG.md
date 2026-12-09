@@ -4,10 +4,15 @@ Notable, user-visible changes to G²RINS. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Graph generation now raises `InconsistentChiralityClass` for non-tetrahedral atom stereochemistry: square-planar `@SP1`–`@SP3`, allene (including `CC=[C@]=CC`), trigonal-bipyramidal and octahedral marks. Version 1.1.0 accepted these marks and ignored them; they are refused now so that a written geometry is not dropped silently. Sampling carries tetrahedral neighbor order and alkene bond directions only, so square-planar marks, which unreleased development builds applied, are not supported. To generate the molecule with unspecified geometry at the affected atom, remove its chirality mark (for example, change `Cl[Pt@SP1](Cl)(N)N` to `Cl[Pt](Cl)(N)N`). This discards the specified isomer.
+- A three-neighbor lone-pair centre written first, such as `[S@](C)(=O)CC`, raises `UnsupportedChiralLonePairPosition`, because that spelling is read in two ways. Version 1.1.0 ignored the mark. Write a neighbor before the centre and check that the result is the isomer you mean: `C[S@](=O)CC` is the isomer RDKit reads from the original spelling, and `C[S@@](=O)CC` is the one obtained when the lone pair is counted like a leading bracket hydrogen.
+
 ### Added
 
 - Stereoregular repeat units retain tetrahedral configuration (`@`, `@@`, `@TH1`, `@TH2`) and cis/trans double-bond geometry in sampled chains and unit P-SMILES. Write the full configuration pattern in a repeat unit or specify deterministic alternation. For example, `[<]/C=C\[>]` and `[<]/C=C/[>]` give distinct cis and trans repeat units. Capping an alkene with a second ordinary hydrogen leaves its terminal double bond unspecified.
-- Molecular weights and exported molecules retain written isotopes such as `[13C]`. The parser can read additional SMILES chirality classes. Generating a polymer graph with one of those classes raises `InconsistentChiralityClass`.
+- Molecular weights and exported molecules retain written isotopes such as `[13C]`. The parser reads explicit SMILES chirality classes and raises `InvalidChiralityOrder` for an order outside the class range.
 - Generative graphs store each site’s written bond direction in `connector_cis_trans_mark` when present. `cis_trans_mark` and `cis_trans_flip` describe the assembled junction. Chiral atoms store `chiral_unpaired_ranks` for sites left open. Rebuild older chiral templates from their G²RINS strings to recover those positions.
 - Sampled graphs identify atoms by `(unit_index, unit_atom)`. A chiral atom’s `chiral_neighbors` preserves written order across relabeling. A marked bond’s `cis_trans_from` identifies the end from which its direction is read. Conversion warns when these references are missing and leaves the affected stereo unspecified.
 - A chiral atom with two bonding sites at the same written position raises `UnsupportedChiralConnectorPosition`. Use one connector such as `[<,<1]` for a site that can meet either partner.

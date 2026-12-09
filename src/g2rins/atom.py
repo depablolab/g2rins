@@ -320,10 +320,10 @@ class Chiral(G2rinsBase):
         """Chiral order within the class (1 for '@', 2 for '@@')."""
         return self._order
 
-    def code(self, degree: int, atom_text: str = "") -> int:
+    def code(self, degree: int, atom_text: str = "", unit_text: str = "") -> int:
         """Tetrahedral configuration of an atom in the polymer graph."""
         if not self.generable or degree not in (3, 4):
-            raise InconsistentChiralityClass(self._symbol, atom_text, degree)
+            raise InconsistentChiralityClass(self._symbol, atom_text, degree, unit_text)
         return self._order
 
     @property
