@@ -2552,7 +2552,7 @@
           "aromatic": false,
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 0],
+          "chiral_neighbor_rank": [1, 0],
           "id": "1e485a3b-6a0e-4754-b58f-20f57b1ef08f",
           "key": 0
         },
@@ -2576,7 +2576,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 1],
+          "chiral_neighbor_rank": [0, 0],
           "transition_weight": 0.5,
           "static": false,
           "propagation_weight": 0,
@@ -2617,14 +2617,14 @@
           "aromatic": false,
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 0],
+          "chiral_neighbor_rank": [0, 1],
           "id": "20ba430c-fad8-4be3-9ede-c9ceac8dc575",
           "key": 0
         },
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [1, 0],
+          "chiral_neighbor_rank": [0, 0],
           "termination_weight": 1.0,
           "static": false,
           "propagation_weight": 0,
@@ -2639,7 +2639,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [1, 0],
+          "chiral_neighbor_rank": [0, 0],
           "propagation_weight": 0.5,
           "static": false,
           "termination_weight": 0,
@@ -2654,7 +2654,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [1, 1],
+          "chiral_neighbor_rank": [0, 0],
           "propagation_weight": 0.5,
           "static": false,
           "termination_weight": 0,
@@ -2701,7 +2701,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 1],
+          "chiral_neighbor_rank": [0, 0],
           "propagation_weight": 0.5,
           "static": false,
           "termination_weight": 0,
@@ -2938,7 +2938,7 @@
           "aromatic": false,
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 0],
+          "chiral_neighbor_rank": [1, 0],
           "id": "4ac1bad6-1424-4aac-ba58-ed5ee8ec65f8",
           "key": 0
         }
@@ -2947,7 +2947,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 1],
+          "chiral_neighbor_rank": [0, 0],
           "transition_weight": 0.5,
           "static": false,
           "propagation_weight": 0,
@@ -2995,7 +2995,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [1, 0],
+          "chiral_neighbor_rank": [0, 0],
           "termination_weight": 1.0,
           "static": false,
           "propagation_weight": 0,
@@ -3010,7 +3010,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [1, 0],
+          "chiral_neighbor_rank": [0, 0],
           "propagation_weight": 0.5,
           "static": false,
           "termination_weight": 0,
@@ -3025,7 +3025,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [1, 1],
+          "chiral_neighbor_rank": [0, 0],
           "propagation_weight": 0.5,
           "static": false,
           "termination_weight": 0,
@@ -3050,7 +3050,7 @@
           "aromatic": false,
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 0],
+          "chiral_neighbor_rank": [0, 1],
           "id": "b3ae05f9-8b98-49f2-80b6-f1451f7391b6",
           "key": 0
         },
@@ -3072,7 +3072,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 1],
+          "chiral_neighbor_rank": [0, 0],
           "propagation_weight": 0.5,
           "static": false,
           "termination_weight": 0,
@@ -3309,7 +3309,7 @@
           "aromatic": false,
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 0],
+          "chiral_neighbor_rank": [1, 0],
           "id": "a0d092e3-da59-4666-afb3-7e31c173627a",
           "key": 0
         }
@@ -3318,7 +3318,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 1],
+          "chiral_neighbor_rank": [0, 0],
           "transition_weight": 0.5,
           "static": false,
           "propagation_weight": 0,
@@ -3366,7 +3366,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [1, 0],
+          "chiral_neighbor_rank": [0, 0],
           "termination_weight": 1.0,
           "static": false,
           "propagation_weight": 0,
@@ -3381,7 +3381,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [1, 0],
+          "chiral_neighbor_rank": [0, 0],
           "propagation_weight": 0.5,
           "static": false,
           "termination_weight": 0,
@@ -3396,7 +3396,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [1, 1],
+          "chiral_neighbor_rank": [0, 0],
           "propagation_weight": 0.5,
           "static": false,
           "termination_weight": 0,
@@ -3421,7 +3421,7 @@
           "aromatic": false,
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 0],
+          "chiral_neighbor_rank": [0, 1],
           "id": "66205970-2e28-4571-9a04-d090533e2cc0",
           "key": 0
         },
@@ -3443,7 +3443,7 @@
         {
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 1],
+          "chiral_neighbor_rank": [0, 0],
           "propagation_weight": 0.5,
           "static": false,
           "termination_weight": 0,
@@ -16169,6 +16169,7 @@
         "gen_weight": 1.0,
         "gen_hierarchy": 0,
         "stochastic_id_tree": [0, -2, -2, -2, -2, -2, -2, -2, -2, -2],
+        "chiral_unpaired_ranks": [],
         "id": "e155c034-3fd3-4110-b863-5d611491a5e9"
       },
       {
@@ -16493,6 +16494,7 @@
         "gen_weight": 1.0,
         "gen_hierarchy": 0,
         "stochastic_id_tree": [0, -2, -2, -2, -2, -2, -2, -2, -2, -2],
+        "chiral_unpaired_ranks": [],
         "id": "1cc444a3-cb59-432e-b307-d72fbfa7ae25"
       },
       {
@@ -16586,6 +16588,7 @@
         "gen_weight": 1.0,
         "gen_hierarchy": 0,
         "stochastic_id_tree": [0, -2, -2, -2, -2, -2, -2, -2, -2, -2],
+        "chiral_unpaired_ranks": [],
         "id": "d7ec37c9-7340-4b75-885e-e57995865715"
       },
       {
@@ -16909,38 +16912,28 @@
       []
     ]
   },
-  "C{[>][<|3|]C[C@H](C)[>|3|], [<]C[C@@H](C)[>];; [<]}|poisson(900)|[H]": {
+  "C{[>][<]/C=C/[>];;[<]}|poisson(900)|[H]": {
     "directed": true,
     "multigraph": true,
     "graph": [
-      [
-        "g2rins_string",
-        "C{[>] [<|3.0|]C[C@H](C)[>|3.0|], [<]C[C@@H](C)[>]; ;  [<]}|poisson(900.0)|[H]"
-      ],
+      ["g2rins_string", "C{[>] [<]/C=C/[>]; ;  [<]}|poisson(900.0)|[H]"],
       [
         "unit_g2rins",
         {
-          "I0": "C{[>] [<|3.0|]C[C@H](C)[>|3.0|], [<]C[C@@H](C)[>]; ;  [<]}|poisson(900.0)|[H]",
-          "R0": "[<|3.0|]C[C@H](C)[>|3.0|]",
-          "R1": "[<]C[C@@H](C)[>]",
-          "T0": "C{[>] [<|3.0|]C[C@H](C)[>|3.0|], [<]C[C@@H](C)[>]; ;  [<]}|poisson(900.0)|[H]"
+          "I0": "C{[>] [<]/C=C/[>]; ;  [<]}|poisson(900.0)|[H]",
+          "R0": "[<]/C=C/[>]",
+          "T0": "C{[>] [<]/C=C/[>]; ;  [<]}|poisson(900.0)|[H]"
         }
       ],
       [
         "unit_node_ids",
         {
-          "I0": ["2636b879-33ed-4662-aa6a-7e9765ea83b0"],
+          "I0": ["016fda62-60d1-46a7-ae07-85150c733397"],
           "R0": [
-            "19fa3765-e6d5-4ee9-9ddf-6a9108fc8ec4",
-            "9cfeb7be-f831-42d5-ae52-0dcbb5fea9a1",
-            "8db00245-c6c8-4894-9a08-4b1cf360a2b5"
+            "015f5e85-69f4-4ebb-9255-74b1acf40494",
+            "a2303668-f86f-4865-9155-7ba196495754"
           ],
-          "R1": [
-            "4d9de9f6-cd68-4385-ac13-fd225f5da250",
-            "36e7c70c-caec-426b-95c9-80d1e391e363",
-            "00e06fd7-7b4e-4cf1-bd67-82a8ca549121"
-          ],
-          "T0": ["ee1f3096-e69a-4172-bf7a-736b3792c655"]
+          "T0": ["c6d924e9-d264-4ef5-ab50-ade305970126"]
         }
       ]
     ],
@@ -16974,100 +16967,7 @@
         "gen_weight": 1.0,
         "gen_hierarchy": 0,
         "stochastic_id_tree": [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
-        "id": "2636b879-33ed-4662-aa6a-7e9765ea83b0"
-      },
-      {
-        "atomic_num": 6,
-        "is_connector_placeholder": false,
-        "aromatic": false,
-        "charge": 0,
-        "num_explicit_h": -1,
-        "chiral": 0,
-        "isotope": 0,
-        "molecular_weight_distribution": [
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 900.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
-        ],
-        "mol_molecular_weight": -1.0,
-        "total_molecular_weight": -1.0,
-        "unit_molar_amounts": [
-          1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
-        ],
-        "init_weight": -1.0,
-        "gen_weight": 3.0,
-        "gen_hierarchy": 0,
-        "stochastic_id_tree": [0, -2, -2, -2, -2, -2, -2, -2, -2, -2],
-        "id": "19fa3765-e6d5-4ee9-9ddf-6a9108fc8ec4"
-      },
-      {
-        "atomic_num": 6,
-        "is_connector_placeholder": false,
-        "aromatic": false,
-        "charge": 0,
-        "num_explicit_h": -1,
-        "chiral": 1,
-        "isotope": 0,
-        "molecular_weight_distribution": [
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 900.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
-        ],
-        "mol_molecular_weight": -1.0,
-        "total_molecular_weight": -1.0,
-        "unit_molar_amounts": [
-          1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
-        ],
-        "init_weight": -1.0,
-        "gen_weight": 3.0,
-        "gen_hierarchy": 0,
-        "stochastic_id_tree": [0, -2, -2, -2, -2, -2, -2, -2, -2, -2],
-        "id": "9cfeb7be-f831-42d5-ae52-0dcbb5fea9a1"
-      },
-      {
-        "atomic_num": 6,
-        "is_connector_placeholder": false,
-        "aromatic": false,
-        "charge": 0,
-        "num_explicit_h": -1,
-        "chiral": 0,
-        "isotope": 0,
-        "molecular_weight_distribution": [
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 900.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
-        ],
-        "mol_molecular_weight": -1.0,
-        "total_molecular_weight": -1.0,
-        "unit_molar_amounts": [
-          1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
-        ],
-        "init_weight": -1.0,
-        "gen_weight": -1.0,
-        "gen_hierarchy": 0,
-        "stochastic_id_tree": [0, -2, -2, -2, -2, -2, -2, -2, -2, -2],
-        "id": "8db00245-c6c8-4894-9a08-4b1cf360a2b5"
+        "id": "016fda62-60d1-46a7-ae07-85150c733397"
       },
       {
         "atomic_num": 6,
@@ -17098,38 +16998,8 @@
         "gen_weight": 1.0,
         "gen_hierarchy": 0,
         "stochastic_id_tree": [0, -2, -2, -2, -2, -2, -2, -2, -2, -2],
-        "id": "4d9de9f6-cd68-4385-ac13-fd225f5da250"
-      },
-      {
-        "atomic_num": 6,
-        "is_connector_placeholder": false,
-        "aromatic": false,
-        "charge": 0,
-        "num_explicit_h": -1,
-        "chiral": 2,
-        "isotope": 0,
-        "molecular_weight_distribution": [
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 900.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
-          [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
-        ],
-        "mol_molecular_weight": -1.0,
-        "total_molecular_weight": -1.0,
-        "unit_molar_amounts": [
-          1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
-        ],
-        "init_weight": -1.0,
-        "gen_weight": 1.0,
-        "gen_hierarchy": 0,
-        "stochastic_id_tree": [0, -2, -2, -2, -2, -2, -2, -2, -2, -2],
-        "id": "36e7c70c-caec-426b-95c9-80d1e391e363"
+        "connector_cis_trans_mark": 2,
+        "id": "015f5e85-69f4-4ebb-9255-74b1acf40494"
       },
       {
         "atomic_num": 6,
@@ -17157,10 +17027,11 @@
           1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
         ],
         "init_weight": -1.0,
-        "gen_weight": -1.0,
+        "gen_weight": 1.0,
         "gen_hierarchy": 0,
         "stochastic_id_tree": [0, -2, -2, -2, -2, -2, -2, -2, -2, -2],
-        "id": "00e06fd7-7b4e-4cf1-bd67-82a8ca549121"
+        "connector_cis_trans_mark": 1,
+        "id": "a2303668-f86f-4865-9155-7ba196495754"
       },
       {
         "atomic_num": 1,
@@ -17191,185 +17062,30 @@
         "gen_weight": -1.0,
         "gen_hierarchy": 0,
         "stochastic_id_tree": [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
-        "id": "ee1f3096-e69a-4172-bf7a-736b3792c655"
+        "id": "c6d924e9-d264-4ef5-ab50-ade305970126"
       }
     ],
     "adjacency": [
       [
         {
-          "cis_trans_mark": 0,
+          "bond_type": 1,
+          "cis_trans_mark": 1,
           "cis_trans_flip": 0,
           "chiral_neighbor_rank": [1, 0],
-          "transition_weight": 0.75,
-          "static": false,
-          "propagation_weight": 0,
-          "termination_weight": 0,
-          "stochastic_id": -1,
-          "transition_role": 4,
-          "bond_type": 1,
-          "aromatic": false,
-          "id": "19fa3765-e6d5-4ee9-9ddf-6a9108fc8ec4",
-          "key": 0
-        },
-        {
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [1, 0],
-          "transition_weight": 0.25,
-          "static": false,
-          "propagation_weight": 0,
-          "termination_weight": 0,
-          "stochastic_id": -1,
-          "transition_role": 4,
-          "bond_type": 1,
-          "aromatic": false,
-          "id": "4d9de9f6-cd68-4385-ac13-fd225f5da250",
-          "key": 0
-        }
-      ],
-      [
-        {
-          "chiral_neighbor_rank": [1, 0],
-          "static": true,
-          "propagation_weight": 0,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
-          "bond_type": 1,
-          "aromatic": false,
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "id": "9cfeb7be-f831-42d5-ae52-0dcbb5fea9a1",
-          "key": 0
-        },
-        {
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 2],
-          "propagation_weight": 0.75,
-          "static": false,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
-          "bond_type": 1,
-          "aromatic": false,
-          "id": "9cfeb7be-f831-42d5-ae52-0dcbb5fea9a1",
-          "key": 1
-        },
-        {
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 2],
-          "propagation_weight": 0.25,
-          "static": false,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
-          "bond_type": 1,
-          "aromatic": false,
-          "id": "36e7c70c-caec-426b-95c9-80d1e391e363",
-          "key": 0
-        }
-      ],
-      [
-        {
-          "chiral_neighbor_rank": [1, 0],
-          "static": true,
-          "propagation_weight": 0,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
-          "bond_type": 1,
-          "aromatic": false,
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "id": "8db00245-c6c8-4894-9a08-4b1cf360a2b5",
-          "key": 0
-        },
-        {
-          "chiral_neighbor_rank": [0, 1],
-          "static": true,
-          "propagation_weight": 0,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
-          "bond_type": 1,
-          "aromatic": false,
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "id": "19fa3765-e6d5-4ee9-9ddf-6a9108fc8ec4",
-          "key": 0
-        },
-        {
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [2, 0],
-          "propagation_weight": 0.75,
-          "static": false,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
-          "bond_type": 1,
-          "aromatic": false,
-          "id": "19fa3765-e6d5-4ee9-9ddf-6a9108fc8ec4",
-          "key": 1
-        },
-        {
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [2, 0],
-          "propagation_weight": 0.25,
-          "static": false,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
-          "bond_type": 1,
-          "aromatic": false,
-          "id": "4d9de9f6-cd68-4385-ac13-fd225f5da250",
-          "key": 0
-        },
-        {
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [2, 0],
           "transition_weight": 1.0,
           "static": false,
           "propagation_weight": 0,
           "termination_weight": 0,
           "stochastic_id": -1,
           "transition_role": 4,
-          "bond_type": 1,
           "aromatic": false,
-          "id": "ee1f3096-e69a-4172-bf7a-736b3792c655",
+          "id": "015f5e85-69f4-4ebb-9255-74b1acf40494",
           "key": 0
         }
       ],
       [
         {
-          "chiral_neighbor_rank": [0, 1],
-          "static": true,
-          "propagation_weight": 0,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
-          "bond_type": 1,
-          "aromatic": false,
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "id": "9cfeb7be-f831-42d5-ae52-0dcbb5fea9a1",
-          "key": 0
-        }
-      ],
-      [
-        {
+          "bond_type": 2,
           "chiral_neighbor_rank": [1, 0],
           "static": true,
           "propagation_weight": 0,
@@ -17377,61 +17093,31 @@
           "transition_weight": 0,
           "stochastic_id": 0,
           "transition_role": 0,
-          "bond_type": 1,
           "aromatic": false,
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "id": "36e7c70c-caec-426b-95c9-80d1e391e363",
+          "id": "a2303668-f86f-4865-9155-7ba196495754",
           "key": 0
         },
         {
-          "cis_trans_mark": 0,
+          "bond_type": 1,
+          "cis_trans_mark": 2,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 2],
-          "propagation_weight": 0.25,
+          "chiral_neighbor_rank": [0, 1],
+          "propagation_weight": 1.0,
           "static": false,
           "termination_weight": 0,
           "transition_weight": 0,
           "stochastic_id": 0,
           "transition_role": 0,
-          "bond_type": 1,
           "aromatic": false,
-          "id": "36e7c70c-caec-426b-95c9-80d1e391e363",
+          "id": "a2303668-f86f-4865-9155-7ba196495754",
           "key": 1
-        },
-        {
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [0, 2],
-          "propagation_weight": 0.75,
-          "static": false,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
-          "bond_type": 1,
-          "aromatic": false,
-          "id": "9cfeb7be-f831-42d5-ae52-0dcbb5fea9a1",
-          "key": 0
         }
       ],
       [
         {
-          "chiral_neighbor_rank": [1, 0],
-          "static": true,
-          "propagation_weight": 0,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
-          "bond_type": 1,
-          "aromatic": false,
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "id": "00e06fd7-7b4e-4cf1-bd67-82a8ca549121",
-          "key": 0
-        },
-        {
+          "bond_type": 2,
           "chiral_neighbor_rank": [0, 1],
           "static": true,
           "propagation_weight": 0,
@@ -17439,73 +17125,40 @@
           "transition_weight": 0,
           "stochastic_id": 0,
           "transition_role": 0,
-          "bond_type": 1,
           "aromatic": false,
           "cis_trans_mark": 0,
           "cis_trans_flip": 0,
-          "id": "4d9de9f6-cd68-4385-ac13-fd225f5da250",
+          "id": "015f5e85-69f4-4ebb-9255-74b1acf40494",
           "key": 0
         },
         {
-          "cis_trans_mark": 0,
+          "bond_type": 1,
+          "cis_trans_mark": 1,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [2, 0],
-          "propagation_weight": 0.25,
+          "chiral_neighbor_rank": [1, 0],
+          "propagation_weight": 1.0,
           "static": false,
           "termination_weight": 0,
           "transition_weight": 0,
           "stochastic_id": 0,
           "transition_role": 0,
-          "bond_type": 1,
           "aromatic": false,
-          "id": "4d9de9f6-cd68-4385-ac13-fd225f5da250",
+          "id": "015f5e85-69f4-4ebb-9255-74b1acf40494",
           "key": 1
         },
         {
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [2, 0],
-          "propagation_weight": 0.75,
-          "static": false,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
           "bond_type": 1,
-          "aromatic": false,
-          "id": "19fa3765-e6d5-4ee9-9ddf-6a9108fc8ec4",
-          "key": 0
-        },
-        {
-          "cis_trans_mark": 0,
+          "cis_trans_mark": 1,
           "cis_trans_flip": 0,
-          "chiral_neighbor_rank": [2, 0],
+          "chiral_neighbor_rank": [1, 0],
           "transition_weight": 1.0,
           "static": false,
           "propagation_weight": 0,
           "termination_weight": 0,
           "stochastic_id": -1,
           "transition_role": 4,
-          "bond_type": 1,
           "aromatic": false,
-          "id": "ee1f3096-e69a-4172-bf7a-736b3792c655",
-          "key": 0
-        }
-      ],
-      [
-        {
-          "chiral_neighbor_rank": [0, 1],
-          "static": true,
-          "propagation_weight": 0,
-          "termination_weight": 0,
-          "transition_weight": 0,
-          "stochastic_id": 0,
-          "transition_role": 0,
-          "bond_type": 1,
-          "aromatic": false,
-          "cis_trans_mark": 0,
-          "cis_trans_flip": 0,
-          "id": "36e7c70c-caec-426b-95c9-80d1e391e363",
+          "id": "c6d924e9-d264-4ef5-ab50-ade305970126",
           "key": 0
         }
       ],

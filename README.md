@@ -22,7 +22,8 @@ G²RINS encodes repeat units, end groups, connectivity, architecture, compositio
 - Encodes polymer connectivity, architecture, composition, and molecular-weight distributions
 - Converts G²RINS strings into generative graphs
 - Generates molecular ensembles as SMILES strings, RDKit molecules, or molecular graphs
-- Carries stereochemistry (`@`, `@@`, `/`, `\`) and isotopes (`[13C]`) from the string into the graphs, the molecules and the P-SMILES
+- Preserves tetrahedral configurations (`@`, `@@`) and cis/trans alkene geometry (`/`, `\`) of stereoregular repeats in sampled chains and unit P-SMILES. Encode an isotactic repeat with one configuration and a syndiotactic repeat with alternating configurations. Written isotopes such as `[13C]` are retained.
+- For a three-neighbor stereocentre with a lone pair, write a neighbor before the centre. A leading centre such as `[S@](C)(=O)CC` raises `UnsupportedChiralLonePairPosition`. Non-tetrahedral atom marks, including square-planar `@SP1`–`@SP3`, raise `InconsistentChiralityClass` during graph generation.
 
 ---
 

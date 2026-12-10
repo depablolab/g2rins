@@ -5,7 +5,11 @@ import threading
 import warnings
 
 from .chem_resource import chirality_code_classes
-from .exception import ChiralityNotApplied
+from .exception import (
+    ChiralityNotApplied,
+    ChiralNeighborOrderMissing,
+    CisTransReferenceMissing,
+)
 
 # Map zero means "unmapped" in RDKit; sequence connection indices start at zero.
 _ATOM_MAP_OFFSET = 1
@@ -60,41 +64,57 @@ def _run_with_big_stack(fn, *args):
     return result[0]
 
 
-# Trans ligand pairs of each square-planar class, by written position of the four neighbors.
-_SQUARE_PLANAR_TRANS_PAIRS = {
-    1: {frozenset((0, 2)), frozenset((1, 3))},
-    2: {frozenset((0, 1)), frozenset((2, 3))},
-    3: {frozenset((0, 3)), frozenset((1, 2))},
-}
-
-
 def _apply_chirality(mol, mol_idx, code, ranks, Chem):
     """Set the chiral tag of atom ``mol_idx`` from its chirality code and the written ranks of its bonds in bond order.
 
     Returns the chirality class when it cannot be applied to the RDKit molecule, else None.
     """
     klass, order = chirality_code_classes[code]
+    if klass != "TH":
+        return klass
     atom = mol.GetAtomWithIdx(mol_idx)
-    if klass == "TH":
-        # RDKit reads the tag against bond order; the mark was written against SMILES order. Correct the parity of the
-        # permutation between the two, counting an implicit H or lone pair written before any neighbor (no rank-0 bond
-        # on a three-coordinate atom) as one more swap.
-        swaps = sum(a > b for i, a in enumerate(ranks) for b in ranks[i + 1 :]) + (len(ranks) == 3 and 0 not in ranks)
-        clockwise = (order == 2) != bool(swaps % 2)
-        atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CW if clockwise else Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
-        return None
-    if klass == "SP" and len(ranks) == 4:
-        # The class is the trans pairing of the four neighbors; restate that pairing in bond order.
-        written_position = {rank: position for position, rank in enumerate(sorted(ranks))}
-        bond_position = {written_position[rank]: position for position, rank in enumerate(ranks)}
-        pairing = {frozenset(bond_position[w] for w in pair) for pair in _SQUARE_PLANAR_TRANS_PAIRS[order]}
-        atom.SetChiralTag(Chem.ChiralType.CHI_SQUAREPLANAR)
-        atom.SetIntProp("_chiralPermutation", next(p for p, pairs in _SQUARE_PLANAR_TRANS_PAIRS.items() if pairs == pairing))
-        return None
-    return klass
+    # RDKit reads the tag in bond order. Account for the permutation from
+    # writing order, including an implicit ligand that RDKit places last.
+    swaps = sum(a > b for i, a in enumerate(ranks) for b in ranks[i + 1 :])
+    if len(ranks) == 3:
+        swaps += next(position for position in range(4) if position not in ranks) % 2 == 0
+    clockwise = (order == 2) != bool(swaps % 2)
+    atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CW if clockwise else Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
+    return None
 
 
 def mol_graph_to_rdkit_mol(mol_graph, kekulize=True):
+    r"""
+    RDKit molecule of a mol graph.
+
+    Stereo is read by identity, so it depends neither on the order in which the
+    graph lists its nodes or the two ends of a bond, nor on the node ids:
+
+    - **unit_index**, **unit_atom** (node): the number of the unit an atom was
+      placed with and its position in that unit. The pair is the name of the
+      atom. A sequence stub or a star has no unit and is named
+      ``("connection", n)`` by its **connection** index. Any other node is
+      named by its id.
+    - **chiral** (node): chirality code, 0 for none.
+    - **chiral_neighbors** (node, chiral atoms): the neighbors in writing order,
+      each a name, None for a position no bond took (it holds a hydrogen), or
+      "implicit" for the bracket H or lone pair. The code refers to this order.
+      A hydrogen node that the list does not name takes one of the positions
+      that hold a hydrogen.
+    - **cis_trans_mark** (edge): 0 none, 1 "/", 2 "\", read from the atom named
+      by **cis_trans_from**.
+
+    The names travel with the nodes, so a graph may be relabeled. The neighbors
+    of one chiral atom, and the two ends of a marked bond, need different names:
+    give two molecules different ``unit_index`` values before bonding them to
+    each other. Equal names there raise ValueError.
+
+    Stereo is read from these references only. A chiral atom without
+    **chiral_neighbors** is left unspecified (ChiralNeighborOrderMissing), and a
+    mark on a bond without **cis_trans_from** is not set
+    (CisTransReferenceMissing): bond ranks and the order in which ``edges()``
+    yields a bond follow the order of the graph's nodes, so they are not read.
+    """
     try:
         from rdkit import Chem
     except ImportError as exc:
@@ -138,27 +158,107 @@ def mol_graph_to_rdkit_mol(mol_graph, kekulize=True):
 
         graph_idx_to_mol_idx[graph_idx] = mol.AddAtom(atom)
 
+    # A stereo reference names an atom by (unit_index, unit_atom), and a sequence stub or a star by its connection
+    # index. These attributes travel with the node, so the graph can be relabeled. Any other node (an older graph) is
+    # named by its node id. A name read back from a JSON file is a list; it is compared as a tuple.
+    def frozen(value):
+        return tuple(frozen(item) for item in value) if isinstance(value, (list, tuple)) else value
+
+    def stereo_name(node, data):
+        if data.get("unit_index") is not None and data.get("unit_atom") is not None:
+            return (data["unit_index"], data["unit_atom"])
+        if data.get("connection") is not None:
+            return ("connection", data["connection"])
+        return node
+
+    names = {node: stereo_name(node, data) for node, data in mol_graph.nodes(data=True)}
+    neighbor_names = {node: [frozen(name) for name in data["chiral_neighbors"]] for node, data in mol_graph.nodes(data=True) if data.get("chiral_neighbors") is not None}
+    taken = set()
+    # Chiral atoms without a neighbor list, and marked bonds without the atom their mark is read from: not read.
+    without_order = set()
+    without_reference = set()
+    # The positions of a chiral atom that hold a hydrogen in this graph: an empty one, the implicit marker, and one
+    # that names no atom bonded to it here (in a sequence fragment the list can name an atom of another unit or a
+    # placeholder that was removed). A hydrogen node the list does not name (a caller wrote the hydrogen as an atom)
+    # takes one of them.
+    bonded_names = {node: set() for node in neighbor_names}
+    for u, v, attr in mol_graph.edges(data=True):
+        if attr["bond_type"] != 0:
+            for node, other in ((u, v), (v, u)):
+                if node in bonded_names:
+                    bonded_names[node].add(names[other])
+    hydrogen_positions = {node: [index for index, name in enumerate(listed) if name is None or name == "implicit" or name not in bonded_names[node]] for node, listed in neighbor_names.items()}
+    for node, listed in neighbor_names.items():
+        bonded = [other for other in mol_graph.neighbors(node) if any(attr["bond_type"] != 0 for attr in _bond_attributes(mol_graph, node, other))]
+        if "implicit" in {names[other] for other in bonded}:
+            raise ValueError(f"Atom {node!r} is bonded to an atom named 'implicit', the marker of a virtual ligand. Give that atom another name.")
+        unnamed = [other for other in bonded if names[other] not in listed and mol_graph.nodes[other]["atomic_num"] == 1]
+        # Unnamed hydrogen atoms take hydrogen positions in bond order; that order decides only when they differ.
+        if len(hydrogen_positions[node]) > 1 and any(int(mol_graph.nodes[other].get("isotope") or 0) for other in unnamed):
+            raise ValueError(f"Ambiguous hydrogen positions at atom {node!r}: name each isotopic hydrogen in chiral_neighbors.")
+    double_bond_atoms = {node for u, v, attr in mol_graph.edges(data=True) if attr["bond_type"] == 2 and not attr["aromatic"] for node in (u, v)}
+    marked_hydrogen_bonds = []
+
     for u, v, attr in mol_graph.edges(data=True):
         # bond_type 0 = association edge (e.g, ion pair): no covalent bond, the
         # counterion renders as a separate "." fragment.
         if attr["bond_type"] == 0:
             continue
-        # cis_trans_mark and chiral_neighbor_rank are read in the orientation edges() yields the edge (lower to higher atom id for sampled graphs).
-        num_bonds = mol.AddBond(graph_idx_to_mol_idx[u], graph_idx_to_mol_idx[v], convert_bond_type(attr))
-        mol.GetBondWithIdx(num_bonds - 1).SetBondDir(bond_dirs.get(attr.get("cis_trans_mark", 0), Chem.BondDir.NONE))
-        for node, rank in zip((u, v), attr.get("chiral_neighbor_rank", (0, 0))):
+        # A mark is read from the atom it names. A mark without that name is not set: read in the order edges() yields
+        # the bond, it would follow the order of the graph's nodes.
+        named = frozen(attr.get("cis_trans_from"))
+        if named is not None and attr.get("cis_trans_mark", 0):
+            if named != names[u] and named != names[v]:
+                raise ValueError(f"The cis/trans mark of bond {u!r}-{v!r} is read from {named!r}, which is not an end of that bond.")
+            if names[u] == names[v]:
+                raise ValueError(f"The two ends of bond {u!r}-{v!r} are both named {named!r}; its cis/trans mark cannot tell which of them it is read from.")
+        begin, end = (v, u) if named is not None and named == names[v] else (u, v)
+        mark = attr.get("cis_trans_mark", 0)
+        if mark and named is None:
+            without_reference.add((u, v))
+            mark = 0
+        # RDKit reads a mark from the begin atom of its bond. The bond begins at its double-bond atom, with the mark
+        # turned round when that is the other end: for some bond orders RemoveHs returns the other isomer when a
+        # hydrogen is the begin atom of its marked bond.
+        if mark and begin not in double_bond_atoms and end in double_bond_atoms:
+            begin, end, mark = end, begin, 3 - mark
+        num_bonds = mol.AddBond(graph_idx_to_mol_idx[begin], graph_idx_to_mol_idx[end], convert_bond_type(attr))
+        mol.GetBondWithIdx(num_bonds - 1).SetBondDir(bond_dirs.get(mark, Chem.BondDir.NONE))
+        if mark and begin in double_bond_atoms and mol_graph.nodes[end]["atomic_num"] == 1 and not mol_graph.nodes[end].get("isotope"):
+            marked_hydrogen_bonds.append(num_bonds - 1)
+        for node, other in ((u, v), (v, u)):
+            neighbors = neighbor_names.get(node)
+            if neighbors is None:
+                # No neighbor list: nothing to read, see below.
+                continue
+            if names[other] not in neighbors and mol_graph.nodes[other]["atomic_num"] == 1 and hydrogen_positions[node]:
+                rank = hydrogen_positions[node].pop(0)
+            else:
+                if names[other] not in neighbors:
+                    raise ValueError(f"Atom {node!r} is bonded to {other!r} (named {names[other]!r}), which is not among its chiral_neighbors {neighbors!r}.")
+                if (node, names[other]) in taken:
+                    raise ValueError(f"Atom {node!r} is bonded to two atoms named {names[other]!r}; its chiral_neighbors cannot tell them apart.")
+                taken.add((node, names[other]))
+                rank = neighbors.index(names[other])
             neighbor_ranks.setdefault(graph_idx_to_mol_idx[node], []).append(rank)
 
     not_applied = set()
     for graph_idx, data in mol_graph.nodes(data=True):
         code = int(data.get("chiral") or 0)
-        if code:
+        # Without a neighbor list a tag would follow the order in which the graph lists its nodes: none is set.
+        if code and graph_idx not in neighbor_names:
+            without_order.add(graph_idx)
+        elif code:
             mol_idx = graph_idx_to_mol_idx[graph_idx]
             klass = _apply_chirality(mol, mol_idx, code, neighbor_ranks.get(mol_idx, []), Chem)
             if klass is not None:
                 not_applied.add(klass)
     for klass in sorted(not_applied):
         warnings.warn(ChiralityNotApplied(klass), stacklevel=2)
+    if without_order:
+        warnings.warn(ChiralNeighborOrderMissing(len(without_order)), stacklevel=2)
+    if without_reference:
+        warnings.warn(CisTransReferenceMissing(len(without_reference)), stacklevel=2)
     if kekulize:
         Chem.SanitizeMol(mol)
         mol.UpdatePropertyCache()
@@ -170,6 +270,13 @@ def mol_graph_to_rdkit_mol(mol_graph, kekulize=True):
         # dangling (under-valent) bond does not trip the valence check.
         Chem.SanitizeMol(mol, sanitizeOps=Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_KEKULIZE)
         mol.UpdatePropertyCache(strict=False)
+    # After valence perception, an ordinary H cap and an implicit H on the
+    # same alkene carbon are equivalent. Remove only the direction on the
+    # cap bond; a neighboring conjugated double bond can still need its mark.
+    for bond_idx in marked_hydrogen_bonds:
+        bond = mol.GetBondWithIdx(bond_idx)
+        if bond.GetBeginAtom().GetTotalNumHs():
+            bond.SetBondDir(Chem.BondDir.NONE)
     Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
     return mol
 
@@ -186,3 +293,9 @@ def rdkit_mol_to_smiles(mol):
 def mol_graph_to_smiles(mol_graph, kekulize=True):
     """Convert a mol graph to a canonical SMILES string; safe for very large graphs."""
     return rdkit_mol_to_smiles(mol_graph_to_rdkit_mol(mol_graph, kekulize=kekulize))
+
+
+def _bond_attributes(graph, u, v):
+    """Attribute dicts of the edges between u and v, for a Graph or a MultiGraph."""
+    data = graph.get_edge_data(u, v)
+    return list(data.values()) if graph.is_multigraph() else [data]

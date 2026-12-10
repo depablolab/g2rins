@@ -18,6 +18,7 @@ from g2rins.atom import AtomSymbol
         g2rins.exception.MissingAtomSymbol("Atom"),
         g2rins.exception.TooManyTokens("Atom", "C", "N"),
         g2rins.exception.UnsupportedBondDescriptor("[<]", "O=[<]C[>]", 2),
+        g2rins.exception.UnsupportedChiralConnectorPosition("[C@H]", ("[<]", "[<1]"), "[<]|[<1][C@H](C)C[>]", "[<,<1]"),
     ],
 )
 @pytest.mark.parametrize("copy_method", ["pickle", "deepcopy"])

@@ -113,6 +113,41 @@ class UnsupportedBondDescriptor(G2RINSError):
         )
 
 
+class UnsupportedChiralConnectorPosition(G2RINSError):
+    """Two or more bond connectors stand at one written position of a chiral atom."""
+
+    def __init__(self, atom_text, connectors, unit_text, merged_connector):
+        self.atom_text = str(atom_text)
+        self.connectors = tuple(str(connector) for connector in connectors)
+        self.unit_text = str(unit_text)
+        self.merged_connector = str(merged_connector)
+        super().__init__(self.atom_text, self.connectors, self.unit_text, self.merged_connector)
+
+    def __str__(self):
+        return (
+            f"Chiral atom {self.atom_text!r} in {self.unit_text!r} has the bond connectors {', '.join(self.connectors)} at one written position. "
+            "Each of them is a bonding site of its own, and a chiral atom takes one neighbor at each written position, so its configuration cannot be read. "
+            f"For one site that bonds to either partner, write a single connector that lists the symbols, {self.merged_connector!r}; "
+            "otherwise give each connector its own position, or remove the chirality mark."
+        )
+
+
+class UnsupportedChiralLonePairPosition(G2RINSError):
+    """A tetrahedral centre with a lone pair is written before all of its neighbors."""
+
+    def __init__(self, atom_text, unit_text):
+        self.atom_text = str(atom_text)
+        self.unit_text = str(unit_text)
+        super().__init__(self.atom_text, self.unit_text)
+
+    def __str__(self):
+        return (
+            f"Chiral atom {self.atom_text!r} in {self.unit_text!r} has three written neighbors, no hydrogen in its brackets and nothing written before it. "
+            "Where its lone pair stands in that spelling is not read consistently, so its configuration cannot be kept. "
+            "Write the atom after one of its neighbors (for example C[S@](=O)c1ccccc1 instead of [S@](C)(=O)c1ccccc1)."
+        )
+
+
 class UnsupportedWildcardGeneration(GenerationError):
     """User wildcard atoms can be represented but not sampled as molecules."""
 
@@ -623,18 +658,53 @@ class InvalidChiralityOrder(ParsingError):
 
 
 class InconsistentChiralityClass(ParsingError):
-    def __init__(self, token, atom_text, degree):
-        super().__init__(token)
+    def __init__(self, token, atom_text, degree, unit_text=""):
+        Exception.__init__(self, token, atom_text, degree, unit_text)
+        self.token = token
         self.atom_text = atom_text
         self.degree = degree
+        self.unit_text = unit_text
 
     def __str__(self):
-        return f"The chirality specification {self.token} of atom {self.atom_text} does not fit its written degree {self.degree}: a bare @/@@ means AL at degree 2, TH at 3 or 4, TB at 5, OH at 6, and an explicit class must match the degree."
+        location = f" in unit {self.unit_text!r}" if self.unit_text else ""
+        token = str(self.token)
+        if token not in ("@", "@@") and not token.startswith("@TH"):
+            # Another class: the number of neighbors is not what is wrong.
+            return (
+                f"Cannot generate {self.token} on {self.atom_text}{location}: polymer atom stereochemistry supports tetrahedral @, @@, @TH1 and @TH2 only. "
+                "Remove the mark to generate the atom without a specified geometry."
+            )
+        return (
+            f"Cannot generate {self.token} on {self.atom_text}{location} with written degree {self.degree}. "
+            "Tetrahedral @, @@, @TH1 and @TH2 need four ligand positions, including any bracket hydrogen or lone pair."
+        )
 
 
 class ChiralityNotApplied(G2RINSWarning):
     def __str__(self):
         return f"Chirality class {self.token} is carried in the graph but not applied to the RDKit molecule; those centers are left unspecified."
+
+
+class ChiralNeighborOrderMissing(ChiralityNotApplied):
+    """Chiral atoms of a mol graph that carry a chirality code but no chiral_neighbors; the token is their number."""
+
+    def __str__(self):
+        return (
+            f"{self.token} chiral atom(s) carry a chirality code but no chiral_neighbors, so those centers are left unspecified in the RDKit molecule. "
+            "Bond ranks (chiral_neighbor_rank) are not read in its place: a graph does not record which end of a bond a rank belongs to, so the order "
+            "would follow the order of the graph's nodes. Sample the molecule again, or give every chiral atom its chiral_neighbors."
+        )
+
+
+class CisTransReferenceMissing(G2RINSWarning):
+    """Bonds of a mol graph that carry a cis/trans mark but no cis_trans_from; the token is their number."""
+
+    def __str__(self):
+        return (
+            f"{self.token} bond(s) carry a cis/trans mark but no cis_trans_from, the atom the mark is read from, so those marks are not set in the "
+            "RDKit molecule. Read in the order the graph lists a bond, a mark would follow the order of the graph's nodes. Sample the molecule again, "
+            "or name the atom in cis_trans_from."
+        )
 
 
 class UnknownIsotopeMass(G2RINSWarning):
