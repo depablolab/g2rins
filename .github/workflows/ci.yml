@@ -59,7 +59,7 @@ jobs:
       - name: Run tests
         run: python -m pytest tests/ -vvv
 
-  # Full compatibility matrix after merges to main or next, on the monthly schedule, and on manual dispatch.
+  # Full compatibility matrix after merges to main, next or integration/core, on the monthly schedule, and on manual dispatch.
   full-tests:
     name: Full Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
     if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

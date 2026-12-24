@@ -180,6 +180,24 @@ def test_mismatched_junction_orders_are_refused_when_the_graph_is_built(text):
         g2rins.G2rins.make(text).get_graph_creator().get_generative_graph()
 
 
+def test_unit_psmiles_star_stays_single_where_a_graph_mixes_junction_orders():
+    # Vinyl-terminated polyethylene, the end group cut on its double bond. The
+    # string, with '[<]=C', is refused when the graph is built, but the graph
+    # that version 1.1.0 exported from it can still be handed to EnsembleCreator.
+    graph = g2rins.G2rins.make("{[] [<]CC[>]; [H][>]; [<]C []}|gauss(1000, 100)|").get_graph_creator().get_generative_graph()
+    for _u, _v, data in graph.edges(data=True):
+        if data["termination_weight"] > 0:
+            data["bond_type"] = 2
+    creator = EnsembleCreator(graph)
+    result = creator.create_ensemble(5, output_format="smiles", ensemble_info=True, seed=0)
+    # The repeat unit's [>] bonds singly to the next unit and doubly to the end
+    # group. No single order fits every chain there, so its star keeps the
+    # SMILES default, while the end group's star keeps its double bond.
+    references = {"I0": "[H][*:1]", "R0": "[*:1]CC[*:2]", "T0": "[*:1]=C"}
+    assert {unit_id: _canonical(info["psmiles"]) for unit_id, info in result.units.items()} == {unit_id: _canonical(reference) for unit_id, reference in references.items()}
+    _assert_public_unit_contract(creator, result)
+
+
 @pytest.mark.parametrize("output_format", ["mol_graph", "smiles"])
 def test_over_valent_junction_names_its_unit(output_format):
     creator = _make_creator(CAPPED_POLYENE_TYPO)
