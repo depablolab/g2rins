@@ -380,10 +380,12 @@ class StochasticMissingPath(ParsingWarning):
 
 class IncompatibleBondTypeBondConnector(ParsingError):
     def __init__(self, bond_type_lhs, bond_type_rhs, written_path):
-        super().__init__(None)
         self.bond_type_lhs = bond_type_lhs
         self.bond_type_rhs = bond_type_rhs
         self.written_path = written_path
+        self.token = None
+        # One base initialization: args mirror __init__ so pickling round-trips.
+        Exception.__init__(self, bond_type_lhs, bond_type_rhs, written_path)
 
     def __str__(self):
         return f"Two bond connectors that bond to each other join bonds of different order, so the bond between their atoms is undefined. Written from one atom to the other, through the bond connectors: {self.written_path}, where a bond written without a symbol is single. The two bonds leading to connecting bond connectors and any symbol written between the bond connectors must have the same order (the cis/trans symbols / and \\ are single bonds): '[<]=CC[>]' joins a double bond with an implicit single bond, '[<]=CC=[>]' is consistent."
