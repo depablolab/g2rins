@@ -4,14 +4,28 @@ Notable, user-visible changes to G²RINS. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Bonds of different order leading to connecting bond connectors (e.g. `[<]=CC[>]`) raise `IncompatibleBondTypeBondConnector`, now a `ParsingError`, when the generative graph is built without its bond connectors (the default of `get_generative_graph`); previously only two written symbols were compared and the mismatch was a warning that dropped the pairing. A warning filter that names the class (`category=IncompatibleBondTypeBondConnector`) is no longer valid, because the class is not a warning: remove the filter and catch the exception around `get_generative_graph`. A bond connector written without a bond symbol is a single bond, as an unwritten bond between two neighboring aliphatic atoms is in SMILES. Unlike a ring-closure digit, it does not take the symbol written on its partner, so two bond connectors that bond have to write the same bond. Changing a symbol changes the molecule: `[<]=CC=[>]` is a polyene and `[<]CC[>]` is polyethylene. Where an end group cannot carry the multiple bond (a hydrogen, for example), write the same backbone with the repeat unit cut on a single bond, `[<]C=C[>]`. G²RINS does not canonicalize: the two cuts are different strings with different unit pSMILES.
+- The same rule covers a bond symbol written at the boundary of a stochastic object: the unwritten bond of a bond connector is single, and a symbol written next to the object or between two objects has to agree with the bonds of the bond connectors it reaches. `C={[<] [<]CC[>];; [>]}|gauss(400,10)|=C`, which built before, raises `IncompatibleBondTypeBondConnector`; a bond of another order than the one the bond connectors write has to be spelled with the multiply bonded atom outside the stochastic object (`C=C{[<] [<]CC[>];; [>]}|gauss(400,10)|C=C`). The aromatic symbol `:` is an order of its own: it pairs with neither a single bond nor an unwritten one, so it has to be written on both bond connectors.
+- A chirality specification whose order lies outside its class is refused when the string is read. `[C@OH45]` and `[C@TB21]` report `InvalidChiralityOrder` as the cause of the parser's error; `@TH3` is a syntax error. The tetrahedral class takes 1 or 2: `@TH1` is `@` and `@TH2` is `@@`.
+
+### Added
+
+- Warnings `IsomerSymbolsNotInGraph` (from `get_generative_graph`) and `IsomerSymbolsIgnoredInGeneration` (from `get_ensemble_creator`) when a string writes isotope, chirality or cis/trans symbols: they parse, but the generative graph does not encode them and generation does not apply them yet (available soon).
+
 ### Fixed
 
-- Unit pSMILES stars keep the bond order of their connection. Every star was single-bonded, so a connection written with `=` or `#` gave the unit hydrogens that no chain has: `[<]=CC=[>]` rendered as `C(C[*:2])[*:1]` (two CH2 groups) although its chains are polyenes. Stars, including split-atom placeholders, now bond at the order of their site's junctions, so that unit renders as `[*:1]=CC=[*:2]` and `C#[>]` as `C#[*:1]`. A connector written without a bond symbol whose partners bond at different orders keeps a single bond. Star bonds stay non-aromatic, so aromatic ring-to-ring junctions render as before.
+- Unit pSMILES stars keep the bond order of their connection. Every star was single-bonded, so a connection written with `=` or `#` gave the unit hydrogens that no chain has: `[<]=CC=[>]` rendered as `C(C[*:2])[*:1]` (two CH2 groups) although its chains are polyenes. Stars, including split-atom placeholders, now bond at the order of their site's junctions, so that unit renders as `[*:1]=CC=[*:2]` and `C#[>]` as `C#[*:1]`. Star bonds stay non-aromatic, so aromatic ring-to-ring junctions render as before.
 - Unit pSMILES rendering wraps RDKit's `AtomValenceException` as `UnitJunctionValenceError` and reports the unit ID, its G²RINS text, and the bond order at each connection site. A tert-butyl end group written `CC(C)(C)=[>]` triggers this error with `ensemble_info=True` and the default `mol_graph` output. With `output_format="smiles"`, RDKit can raise an error earlier while converting the sampled chain.
 - Before exporting an aromatic unit pSMILES, G²RINS checks that RDKit can kekulize a copy with its connection stars attached. A phenyl end group joined to a PPV chain by a double bond now raises `UnitKekulizationError` with the unit ID, its source text, and RDKit's reason.
 - Unit pSMILES export now also compares the sorted `(element, hydrogen count)` pairs for each unit's real atoms against the template.
+- The cis/trans bond symbols `/` and `\` leading to connecting bond connectors are single bonds and no longer count as a bond-type mismatch, which dropped every pairing of e.g. `[<]/C=C\[>]` and crashed generation; paths through atoms no longer emit spurious `IncompatibleBondTypeBondConnector` warnings.
+- A bond symbol written on a ring-closure digit (e.g. `C=1CCCCC1`) is applied to the ring bond instead of being dropped; the two digits of a ring closure writing contradicting symbols raise `DoubleBondSymbolDefinition` (the directional symbols `/` and `\` are read along the string, so on the two digits they agree when opposite, e.g. `C/1CCCCC\1`; a directional symbol on one digit and `-` on the other, e.g. `C/1CCCCC-1`, raise as well).
 
 ## [1.1.0] - 2026-10-05
+
+<a id="v1-1-0-breaking-changes"></a>
 
 ### Breaking changes
 
@@ -27,7 +41,7 @@ Notable, user-visible changes to G²RINS. The format is based on [Keep a Changel
 
 ### Added
 
-- `mark_legacy_connector_placeholders(graph)` provides explicit migration for legacy datasets with known placeholder semantics; see [Breaking changes](#breaking-changes) for its assumptions and limitations. It marks unmarked zero-number nodes whose static degree is not one (a terminal `[<]*`, a backbone `C*C`) as user wildcards. Migration and ensemble validation count incoming and outgoing static neighbors, including when a reverse non-static edge exists. Export and generation require explicit identity on zero-number nodes.
+- `mark_legacy_connector_placeholders(graph)` provides explicit migration for legacy datasets with known placeholder semantics; see [Breaking changes](#v1-1-0-breaking-changes) for its assumptions and limitations. It marks unmarked zero-number nodes whose static degree is not one (a terminal `[<]*`, a backbone `C*C`) as user wildcards. Migration and ensemble validation count incoming and outgoing static neighbors, including when a reverse non-static edge exists. Export and generation require explicit identity on zero-number nodes.
 - `UnitLabels.unit_nodes` exposes the per-unit node partition behind `unit_id` and `bond_id`, so consumers no longer rebuild it by scanning every node.
 - `TransitionRole`, the integer encoding of the `transition_role` edge field (0 not a transition, 1 stochastic, 2 forced entry, 3 forced exit, 4 global), exported from `g2rins`.
 - `CONTRIBUTING.md`, `CITATION.cff`, this changelog, issue forms, and a pull request template.

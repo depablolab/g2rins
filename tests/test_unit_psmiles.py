@@ -15,6 +15,7 @@ from rdkit import Chem
 import g2rins
 from g2rins.ensemble_creator import EnsembleCreator, _connection_bond_orders
 from g2rins.exception import (
+    IncompatibleBondTypeBondConnector,
     InvalidUnitPSmiles,
     NoValidGenerationSource,
     UnitJunctionValenceError,
@@ -37,8 +38,8 @@ POLYYNE = "{[] [<]#CC#[>]; C#[>]; [<]#C []}|gauss(300, 30)|"
 # The methyl-capped [>2] and the double-bonded =[>1] split their carbon.
 BRANCHED_POLYENE = "{[] [<1]=CC([>2])=[>1]; C=[>1]; [<1]=C, [<2]C []}|gauss(400, 40)|"
 POLYPHENYLENE = "{[] [<]c1ccc([>])cc1; [H][>]; [<][H] []}|gauss(600, 60)|"
-# The undecorated [<] meets the hydrogen initiator with a single bond and the
-# preceding unit's =[>] with a double bond.
+# The undecorated [<] would meet the hydrogen initiator with a single bond and
+# the preceding unit's =[>] with a double bond.
 MIXED_JUNCTION_ORDERS = "{[] [<]CC=[>]; [H][>]; [<]=C []}|gauss(300, 30)|"
 # Real polymers written with the unit cut on a backbone double bond:
 # tert-butyl-capped polyenes, the polyazomethine of terephthalaldehyde and
@@ -161,13 +162,22 @@ def test_unit_psmiles_stars_bond_at_the_junction_order(text, references):
     assert sum(info["count"] * _hydrogen_total(info["psmiles"]) for info in result.units.values()) == sum(_hydrogen_total(chain) for chain in result.chains)
 
 
-def test_unit_psmiles_star_stays_single_where_junction_orders_differ():
-    creator = _make_creator(MIXED_JUNCTION_ORDERS)
-    result = creator.create_ensemble(5, output_format="smiles", ensemble_info=True, seed=0)
-    # No single order fits every chain at the undecorated [<], so it keeps the
-    # SMILES default while =[>] keeps its double bond.
-    assert _canonical(result.units["R0"]["psmiles"]) == _canonical("[*:1]CC=[*:2]")
-    _assert_public_unit_contract(creator, result)
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(MIXED_JUNCTION_ORDERS, id="mixed-orders-at-one-site"),
+        # The two misspelt strings of the PR 25 review: an end group with an
+        # unwritten bond on a site whose partner writes '='.
+        pytest.param("{[] [<]=CC=[>]; [H][>]; [<][H] []}|gauss(300, 30)|", id="review-hydrogen-end-groups-on-a-polyene"),
+        pytest.param("{[] [<]N([>1])C[>]; C[>]; [<][H], [<1]=O []}|gauss(300, 30)|", id="review-unwritten-site-meets-double-bonded-oxygen"),
+        pytest.param("{[] [<]=Cc1ccc(C=[>])cc1; c1ccccc1[>]; [<]c1ccccc1 []}|gauss(1000, 100)|", id="ppv-phenyl-cap-with-unwritten-bond"),
+    ],
+)
+def test_mismatched_junction_orders_are_refused_when_the_graph_is_built(text):
+    # A bond connector written without a bond symbol is single, so these
+    # strings are refused before any unit pSMILES is rendered.
+    with pytest.raises(IncompatibleBondTypeBondConnector):
+        g2rins.G2rins.make(text).get_graph_creator().get_generative_graph()
 
 
 @pytest.mark.parametrize("output_format", ["mol_graph", "smiles"])
@@ -192,8 +202,8 @@ def test_over_valent_junction_names_its_unit(output_format):
 
 @pytest.mark.parametrize(
     ("initiator", "terminator"),
-    [("c1ccccc1[>]", "[<]c1ccccc1"), ("c1ccccc1=[>]", "[<]=c1ccccc1")],
-    ids=["implicit-cap-bond", "explicit-cap-double-bond"],
+    [("c1ccccc1=[>]", "[<]=c1ccccc1")],
+    ids=["explicit-cap-double-bond"],
 )
 def test_ppv_phenyl_cap_reports_unit_kekulization_error(initiator, terminator):
     text = f"{{[] [<]=Cc1ccc(C=[>])cc1; {initiator}; {terminator} []}}|gauss(1000, 100)|"
