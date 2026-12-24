@@ -5,10 +5,12 @@ on:
     branches:
       - main
       - next
+      - integration/core
   pull_request:
     branches:
       - main
       - next
+      - integration/core
 
   schedule:
     - cron: "0 0 1 * *"
