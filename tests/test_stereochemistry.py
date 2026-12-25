@@ -996,6 +996,57 @@ def test_phosphorus_with_a_lone_pair_keeps_its_configuration_in_the_fragments(ma
         assert {_written(fragment) for fragment in chain} == {_unit_with_hydrogens(_phosphine_units(mark)[0])}
 
 
+# A limit that the README names: a lone-pair centre with three single bonds and one ring-closure digit on it comes out as the
+# mirror image of what RDKit reads from the same text. The first four units are expected to fail until that is corrected, and the
+# marker is strict, so that it has to go with the correction. The last two are read as written and have to stay so: the centre has a
+# double bond, or two ring digits. All six units are made up, not known polymers: no polymer in this file has such an atom.
+RING_DIGIT_LIMIT = pytest.mark.xfail(raises=AssertionError, strict=True, reason="README: a ring digit on a lone-pair centre with three single bonds gives the mirror image")
+RING_LONE_PAIR_UNITS = [
+    pytest.param("[<]CC(C[P{mark}]1CCCC1C)[>]", id="phospholane", marks=RING_DIGIT_LIMIT),
+    pytest.param("[<]C[P{mark}]1CCCC1C[>]", id="phospholane-in-the-backbone", marks=RING_DIGIT_LIMIT),
+    pytest.param("[<]CC(C[N{mark}]1CC1C)[>]", id="aziridine", marks=RING_DIGIT_LIMIT),
+    pytest.param("[<]CC(C[S{mark}+]1CCCC1C)[>]", id="thiolanium", marks=RING_DIGIT_LIMIT),
+    pytest.param("[<]CC(CC1CCC[S{mark}]1=O)[>]", id="ring-sulfoxide"),
+    pytest.param("[<]CC(C1CCC2CCC[P{mark}]12)[>]", id="two-ring-digits"),
+]
+
+
+def _ring_polymer(unit):
+    """A chain of 9 to 15 units between two methyl groups, and the record of its repeat unit."""
+    pytest.importorskip("rdkit.Chem")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        creator = g2rins.G2rins.make(f"{{[] {unit}; C[>]; [<]C []}}|uniform(1450,1550)|").get_graph_creator().get_ensemble_creator()
+        result = creator.create_ensemble(1, output_format="smiles", ensemble_info=True, seed=0)
+    return result.chains[0], result.units["R0"]
+
+
+def _is_the_written_isomer(smiles, by_hand, mirror):
+    """Whether a molecule is the written isomer and not its mirror image. A third molecule fails the test, also where a failure is expected."""
+    found, by_hand, mirror = (_written(text) for text in (smiles, by_hand, mirror))
+    if by_hand == mirror or found not in (by_hand, mirror):
+        pytest.fail(f"neither the written isomer nor its mirror image: {found}")
+    return found == by_hand
+
+
+@pytest.mark.parametrize("mark", ["@", "@@"])
+@pytest.mark.parametrize("unit", RING_LONE_PAIR_UNITS)
+def test_ring_atom_with_a_lone_pair_keeps_its_configuration_in_the_chain(unit, mark):
+    """The chain is the one RDKit reads from the unit text repeated between the two methyl groups."""
+    written, mirrored = unit.format(mark=mark), unit.format(mark={"@": "@@", "@@": "@"}[mark])
+    chain, record = _ring_polymer(written)
+    assert _is_the_written_isomer(chain, *(_repeated(text, record["count"], "C", "C") for text in (written, mirrored)))
+
+
+@pytest.mark.parametrize("mark", ["@", "@@"])
+@pytest.mark.parametrize("unit", RING_LONE_PAIR_UNITS)
+def test_ring_atom_with_a_lone_pair_keeps_its_configuration_in_the_unit_psmiles(unit, mark):
+    """The unit pSMILES is the one RDKit reads from the unit text with a mapped star at each connector."""
+    written, mirrored = unit.format(mark=mark), unit.format(mark={"@": "@@", "@@": "@"}[mark])
+    _chain, record = _ring_polymer(written)
+    assert _is_the_written_isomer(record["psmiles"], *(text.replace("[<]", "[*:1]").replace("[>]", "[*:2]") for text in (written, mirrored)))
+
+
 def test_mark_on_a_carbon_with_two_neighbors_and_two_hydrogens_is_refused():
     """A typo, not a polymer: polypropylene written without its methyl leaves a CH2 with a mark."""
     unit = "[<]C[C@H][>]"
