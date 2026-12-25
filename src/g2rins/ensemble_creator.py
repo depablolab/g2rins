@@ -895,10 +895,13 @@ def _connection_bond_orders(generative_graph):
     """
     Junction bond order of every connection node (see
     :func:`derive_unit_labels`): the order all of its non-static edges share.
-    A descriptor written with a bond symbol gives each of its edges that
-    order. One written without takes each partner's, so where those orders
-    differ no chain-wide order exists and the site keeps the SMILES default,
-    a single bond.
+    In a graph built from a string every site has one order: a descriptor
+    written with a bond symbol gives each of its edges that order, one written
+    without is single, and descriptors that bond at different orders are
+    refused when the graph is built. A graph handed straight to
+    ``EnsembleCreator`` can still carry a site whose non-static edges differ
+    in order. No chain-wide order exists there, and the site keeps the SMILES
+    default, a single bond.
     """
     edge_orders = {}
     for u, v, data in generative_graph.edges(data=True):

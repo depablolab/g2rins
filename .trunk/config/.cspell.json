@@ -260,6 +260,8 @@
     "phenylenediamine",
     "vinylene",
     "divinylbenzene",
-    "pyridone"
+    "pyridone",
+    "klass",
+    "excinfo"
   ]
 }

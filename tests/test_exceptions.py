@@ -18,6 +18,7 @@ from g2rins.atom import AtomSymbol
         g2rins.exception.MissingAtomSymbol("Atom"),
         g2rins.exception.TooManyTokens("Atom", "C", "N"),
         g2rins.exception.UnsupportedBondDescriptor("[<]", "O=[<]C[>]", 2),
+        g2rins.exception.IncompatibleBondTypeBondConnector("=", "-", "C=[<][>]C"),
     ],
 )
 @pytest.mark.parametrize("copy_method", ["pickle", "deepcopy"])
@@ -201,11 +202,24 @@ def test_warn_counterion_fallback_and_imbalance(smi):
         g2rins.G2rins.make(smi).get_graph_creator()
 
 
-@pytest.mark.parametrize("smi", [])
-def test_warn_incompatible_bond_type_bond_connectors(smi):
-    with pytest.warns(g2rins.exception.IncompatibleBondTypeBondConnector):
-        obj = g2rins.G2rins.make(smi)
-        obj.get_graph_creator()
+@pytest.mark.parametrize("smi", ["{[] [<]=CC[>]; [H][>]; [<][H] []}|gauss(400,10)|", "{[] [$]=CC[$]; [H][$]; [$][H] []}|gauss(400,10)|"])
+def test_incompatible_bond_order_at_bond_connectors_raises(smi):
+    # Connector paths are merged when the generative graph is requested, so the error surfaces there, not at parse time.
+    with pytest.raises(g2rins.exception.IncompatibleBondTypeBondConnector):
+        g2rins.G2rins.make(smi).get_graph_creator().get_generative_graph()
+
+
+def test_incompatible_bond_order_error_from_a_string_round_trips():
+    # A polyene misspelt with '=' on one bond connector only.
+    with pytest.raises(g2rins.exception.IncompatibleBondTypeBondConnector) as caught:
+        g2rins.G2rins.make("{[] [<]=CC[>]; [H][>]; [<][H] []}|gauss(400,10)|").get_graph_creator().get_generative_graph()
+    diagnostic = caught.value
+    assert (diagnostic.bond_type_lhs, diagnostic.bond_type_rhs) in {("=", "-"), ("-", "=")}
+    for restored in (pickle.loads(pickle.dumps(diagnostic)), copy.deepcopy(diagnostic)):
+        assert type(restored) is g2rins.exception.IncompatibleBondTypeBondConnector
+        assert restored.args == diagnostic.args
+        assert vars(restored) == vars(diagnostic)
+        assert str(restored) == str(diagnostic)
 
 
 undefined_distribution = [
