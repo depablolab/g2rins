@@ -30,10 +30,11 @@ from .exception import (
     G2RINSWarning,
     IncompatibleBondTypeBondConnector,
     IncompatibleGenerativeGraphSchema,
-    IsomerSymbolsIgnoredInGeneration,
-    IsomerSymbolsNotInGraph,
+    InconsistentChiralityClass,
     TooManyStochasticObjects,
     UnsupportedBondDescriptor,
+    UnsupportedChiralConnectorPosition,
+    UnsupportedChiralLonePairPosition,
 )
 from .util import _determine_darkness_from_hex
 
@@ -46,9 +47,15 @@ _AROMATIC_NAME = "aromatic"
 _BOND_TYPE_NAME = "bond_type"
 _CONNECTOR_PLACEHOLDER_NAME = "is_connector_placeholder"
 _TRANSITION_ROLE_NAME = "transition_role"
+_CHIRAL_NAME = "chiral"
+_ISOTOPE_NAME = "isotope"
+_CIS_TRANS_MARK_NAME = "cis_trans_mark"
+_CONNECTOR_MARK_NAME = "connector_cis_trans_mark"
+_CHIRAL_NEIGHBOR_RANK_NAME = "chiral_neighbor_rank"
+_CHIRAL_UNPAIRED_RANKS_NAME = "chiral_unpaired_ranks"
+_CIS_TRANS_FLIP_NAME = "cis_trans_flip"
 _NON_STATIC_ATTR = (_PROPAGATION_NAME, _TERMINATION_NAME, _TRANSITION_NAME)
 _STOCHASTIC_TREE_DEPTH = 10
-_CIS_TRANS_SYMBOLS = ("/", "\\")
 
 
 def _bond_order(bond_type):
@@ -77,6 +84,16 @@ class TransitionRole(IntEnum):
     FORCED_ENTRY = 2
     FORCED_EXIT = 3
     GLOBAL = 4
+
+
+def _reverse_edge_data(edge_data):
+    r"""Edge attributes as seen from the opposite endpoint: a "/" read one way is a "\" read the other, and the neighbor ranks swap."""
+    reversed_data = dict(edge_data)
+    if edge_data.get(_CIS_TRANS_MARK_NAME):
+        reversed_data[_CIS_TRANS_MARK_NAME] = 3 - edge_data[_CIS_TRANS_MARK_NAME]
+    if _CHIRAL_NEIGHBOR_RANK_NAME in edge_data:
+        reversed_data[_CHIRAL_NEIGHBOR_RANK_NAME] = edge_data[_CHIRAL_NEIGHBOR_RANK_NAME][::-1]
+    return reversed_data
 
 
 def is_static_edge(edge_data):
@@ -618,10 +635,15 @@ def generative_graph_json_data(generative_graph):
 
 
 class _HalfBond:
-    def __init__(self, node, node_id: str, bond_attributes: dict):
+    def __init__(self, node, node_id: str, bond_attributes: dict, rank: int = 0):
         self.node = node
         self.node_id = node_id
         self.bond_attributes = bond_attributes
+        # Position of this bond among the node's neighbors in SMILES writing order (preceding atom first); chirality marks refer to it.
+        self.rank = rank
+
+    def with_rank(self, rank: int) -> "_HalfBond":
+        return _HalfBond(self.node, self.node_id, self.bond_attributes, rank)
 
     def __str__(self):
         return f"HalfBond({str(self.node)}, {self.node_id}, {self.bond_attributes})"
@@ -682,13 +704,17 @@ class _PartialGraph:
             raise ValueError(overlapping_keys)
 
         new_bond_attributes = self_half_bond_edge.bond_attributes | other_half_bond_edge.bond_attributes
+        new_bond_attributes[_CHIRAL_NEIGHBOR_RANK_NAME] = [self_half_bond_edge.rank, other_half_bond_edge.rank]
         self.g.add_edge(self_half_bond_edge.node_id, other_half_bond_edge.node_id, **new_bond_attributes)
 
     def add_ring_bond(self, ring_bond, half_bond: _HalfBond) -> bool:
         # The digit's own bond symbol belongs to the ring bond alone, so it goes on a copy of the atom's half-bond attributes.
-        half_bond = _HalfBond(half_bond.node, half_bond.node_id, dict(half_bond.bond_attributes))
-        if ring_bond.bond_symbol is not None:
-            half_bond.bond_attributes[_BOND_TYPE_NAME] = ring_bond.bond_symbol
+        half_bond = _HalfBond(half_bond.node, half_bond.node_id, dict(half_bond.bond_attributes), half_bond.rank)
+        symbol = ring_bond.bond_symbol
+        if symbol is not None:
+            half_bond.bond_attributes[_BOND_TYPE_NAME] = symbol
+            if symbol.cis_trans_mark:
+                half_bond.bond_attributes[_CIS_TRANS_MARK_NAME] = symbol.cis_trans_mark
 
         if ring_bond.idx in self.ring_bond_map:
             self._close_ring_bond(self.ring_bond_map.pop(ring_bond.idx), half_bond, ring_bond.idx)
@@ -698,19 +724,18 @@ class _PartialGraph:
         return True
 
     def _close_ring_bond(self, opening: _HalfBond, closing: _HalfBond, ring_bond_idx: int) -> None:
-        closing = _HalfBond(closing.node, closing.node_id, dict(closing.bond_attributes))
+        closing = _HalfBond(closing.node, closing.node_id, dict(closing.bond_attributes), closing.rank)
+        # The edge runs from the opening digit to the closing one, so a mark written at the closing digit is read the other way.
+        if closing.bond_attributes.get(_CIS_TRANS_MARK_NAME):
+            closing.bond_attributes[_CIS_TRANS_MARK_NAME] = 3 - closing.bond_attributes[_CIS_TRANS_MARK_NAME]
         # Both digits may write the bond symbol, in which case they have to agree and it is kept once.
         if _BOND_TYPE_NAME in opening.bond_attributes and _BOND_TYPE_NAME in closing.bond_attributes:
-            opening_symbol = str(opening.bond_attributes[_BOND_TYPE_NAME])
-            closing_symbol = str(closing.bond_attributes[_BOND_TYPE_NAME])
-            # Two directional symbols are read along the string, so they describe the same bond only when opposite.
-            if opening_symbol in _CIS_TRANS_SYMBOLS and closing_symbol in _CIS_TRANS_SYMBOLS:
-                agree = opening_symbol != closing_symbol
-            else:
-                agree = opening_symbol == closing_symbol
+            opening_symbol, closing_symbol = opening.bond_attributes[_BOND_TYPE_NAME], closing.bond_attributes.pop(_BOND_TYPE_NAME)
+            opening_mark, closing_mark = opening.bond_attributes.get(_CIS_TRANS_MARK_NAME), closing.bond_attributes.pop(_CIS_TRANS_MARK_NAME, None)
+            # Two directional symbols are read along the string, so their marks, not their spellings, decide whether they agree.
+            agree = opening_mark == closing_mark if opening_mark and closing_mark else str(opening_symbol) == str(closing_symbol)
             if not agree:
-                raise DoubleBondSymbolDefinition(self, closing.bond_attributes[_BOND_TYPE_NAME], opening.bond_attributes, ring_bond_symbols=(ring_bond_idx, opening_symbol, closing_symbol))
-            del closing.bond_attributes[_BOND_TYPE_NAME]
+                raise DoubleBondSymbolDefinition(self, closing_symbol, opening.bond_attributes, ring_bond_symbols=(ring_bond_idx, str(opening_symbol), str(closing_symbol)))
         self.add_half_bond_edge(opening, closing)
 
     def __str__(self):
@@ -733,7 +758,9 @@ class GraphCreator:
 
     Raw graphs with explicit descriptors remain available for parsing and
     inspection. Removing descriptors for generation or JSON export rejects
-    descriptors between unit atoms with UnsupportedBondDescriptor.
+    descriptors between unit atoms with UnsupportedBondDescriptor, and two or
+    more descriptors at one written position of a chiral atom with
+    UnsupportedChiralConnectorPosition.
     """
 
     def __init__(self, final_partial_graph: _PartialGraph, text: str = ""):
@@ -759,6 +786,30 @@ class GraphCreator:
             neighbors = {v for _, v, edge_data in graph.out_edges(node, data=True) if is_static_edge(edge_data) and isinstance(graph.nodes[v]["obj"], Atom)}
             if len(neighbors) > 1:
                 raise UnsupportedBondDescriptor(data["obj"], data.get("token_text", self.text), len(neighbors))
+
+    def _validate_chiral_connector_positions(self):
+        """A chiral atom takes one neighbor at each written position.
+
+        Two or more descriptors at one position (a descriptor list written beside the atom, or the terminal list of a
+        stochastic object written before it) are bonding sites of their own, each on its placeholder, and every one of
+        them can bond. The configuration of the atom cannot be read with them. One site that bonds to several kinds of
+        partner is a single descriptor that lists the symbols.
+        """
+        graph = self._g
+        for node, data in graph.nodes(data=True):
+            if node in self._bc_idx_set or getattr(data["obj"], "chiral", None) is None:
+                continue
+            connectors_at = defaultdict(list)
+            for _u, placeholder, edge_data in graph.out_edges(node, data=True):
+                if graph.nodes[placeholder].get(_CONNECTOR_PLACEHOLDER_NAME):
+                    position = edge_data.get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[0]
+                    connectors_at[position] += [v for v in dict.fromkeys(v for _p, v in graph.out_edges(placeholder)) if v in self._bc_idx_set]
+            for connectors in connectors_at.values():
+                if len(connectors) > 1:
+                    descriptors = [graph.nodes[connector]["obj"] for connector in connectors]
+                    symbols = [symbol.generate_string(True) for descriptor in descriptors for symbol in (descriptor.symbol or [])]
+                    merged = "[" + ",".join(dict.fromkeys(symbols)) + "]" if symbols else "[<,<1]"
+                    raise UnsupportedChiralConnectorPosition(data["obj"], descriptors, data.get("token_text", self.text), merged)
 
     @staticmethod
     def _create_bc_idx_set(graph):
@@ -845,12 +896,22 @@ class GraphCreator:
                 except KeyError:
                     pass
 
+                # The connector's position at the atom stays on the atom's own bond (below); the placeholder holds none.
                 for attrs in node_to_bc_edges_data:
-                    self._g.add_edge(new_node_idx, bc, **deepcopy(attrs))
+                    attrs = deepcopy(attrs)
+                    if _CHIRAL_NEIGHBOR_RANK_NAME in attrs:
+                        attrs[_CHIRAL_NEIGHBOR_RANK_NAME] = [0, attrs[_CHIRAL_NEIGHBOR_RANK_NAME][1]]
+                    self._g.add_edge(new_node_idx, bc, **attrs)
                 for attrs in bc_to_node_edges_data:
-                    self._g.add_edge(bc, new_node_idx, **deepcopy(attrs))
-                self._g.add_edge(node, new_node_idx)
-                self._g.add_edge(new_node_idx, node)
+                    attrs = deepcopy(attrs)
+                    if _CHIRAL_NEIGHBOR_RANK_NAME in attrs:
+                        attrs[_CHIRAL_NEIGHBOR_RANK_NAME] = [attrs[_CHIRAL_NEIGHBOR_RANK_NAME][0], 0]
+                    self._g.add_edge(bc, new_node_idx, **attrs)
+                # The placeholder takes the written position of its connector: the edge to the atom keeps that rank,
+                # so the neighbor order of the atom can still be read from the atom's own edges.
+                rank = next((attrs[_CHIRAL_NEIGHBOR_RANK_NAME][0] for attrs in node_to_bc_edges_data if _CHIRAL_NEIGHBOR_RANK_NAME in attrs), 0)
+                self._g.add_edge(node, new_node_idx, **{_CHIRAL_NEIGHBOR_RANK_NAME: [rank, 0]})
+                self._g.add_edge(new_node_idx, node, **{_CHIRAL_NEIGHBOR_RANK_NAME: [0, rank]})
 
     @staticmethod
     def _mark_aromatic_bonds(graph):
@@ -870,14 +931,15 @@ class GraphCreator:
     def _duplicate_static_edges(self):
         for u, v, _k, d in list(self._g.edges(keys=True, data=True)):
             if is_static_edge(d):
+                reversed_d = _reverse_edge_data(d)
                 alternate_direction_data = self._g.get_edge_data(v, u)
                 edge_found = False
                 if alternate_direction_data is not None:
                     for key in alternate_direction_data:
-                        if d == alternate_direction_data[key]:
+                        if reversed_d == alternate_direction_data[key]:
                             edge_found = True
                 if not edge_found:
-                    self._g.add_edge(v, u, **d)
+                    self._g.add_edge(v, u, **reversed_d)
 
     # @staticmethod
     # def _remove_unnecessary_static_edges(graph):
@@ -913,6 +975,7 @@ class GraphCreator:
 
     def get_graph_without_bond_connectors(self):
         self._validate_bond_descriptor_anchors()
+        self._validate_chiral_connector_positions()
 
         def conditional_traversal(graph, source, stop_condition):
             """
@@ -1014,6 +1077,16 @@ class GraphCreator:
                         current_type = _STATIC_NAME
 
                     weight_type_list.append(current_type)
+
+                # The path runs source atom -> bond connectors -> target atom; its first and last edges are the two half bonds.
+                # The merged bond carries the source's written mark; a target that wrote the opposite mark on its side is
+                # placed with all its marks inverted (cis_trans_flip), which keeps the double-bond geometry written in both units.
+                source_mark = self.data_path[0].get(_CIS_TRANS_MARK_NAME, 0)
+                target_mark = self.data_path[-1].get(_CIS_TRANS_MARK_NAME, 0)
+                data[_CIS_TRANS_MARK_NAME] = source_mark or target_mark
+                data[_CIS_TRANS_FLIP_NAME] = int(bool(source_mark and target_mark and source_mark != target_mark))
+                # The ranks at the two atoms of the path are the ranks the merged bond gets.
+                data[_CHIRAL_NEIGHBOR_RANK_NAME] = [self.data_path[0].get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[0], self.data_path[-1].get(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])[1]]
 
                 last_rank = 0
                 max_rank = 0
@@ -1304,6 +1377,11 @@ class GraphCreator:
         transition_role_name=_TRANSITION_ROLE_NAME,
         aromatic_name=_AROMATIC_NAME,
         bond_type_name=_BOND_TYPE_NAME,
+        chiral_name=_CHIRAL_NAME,
+        isotope_name=_ISOTOPE_NAME,
+        cis_trans_mark_name=_CIS_TRANS_MARK_NAME,
+        cis_trans_flip_name=_CIS_TRANS_FLIP_NAME,
+        chiral_neighbor_rank_name=_CHIRAL_NEIGHBOR_RANK_NAME,
         smi_bond_mapping=smi_bond_mapping,
     )
     def get_generative_graph(self, include_bond_connectors=False, return_extra_graph_info=False):
@@ -1316,6 +1394,10 @@ class GraphCreator:
         - **is_connector_placeholder**: bool True only for internal split-atom connector placeholders. User-written atoms, including wildcards, carry False.
         - **{aromatic_name}**: bool Indicating the aromaticity of the atom.
         - **charge**: float Nominal charge (not partial charge in Force-Fields) in elementary unit *e*.
+        - **{chiral_name}**: int Tetrahedral configuration, 0 unspecified, 1 @ or @TH1, 2 @@ or @TH2. The code is read against the atom's neighbors sorted by **{chiral_neighbor_rank_name}**.
+        - **connector_cis_trans_mark**: int On a marked connection site, the unit's own direction read from its atom toward its connector (1 for slash, 2 for backslash). Unit P-SMILES uses this mark on the mapped star.
+        - **{isotope_name}**: int Mass number written for the atom ([13C] gives 13); 0 when unspecified.
+        - **chiral_unpaired_ranks**: [int] On every chiral atom: the written positions, among the atom's neighbors, of the connectors that leave no edge in this graph. That is the one connector of an atom when it has no partner in the string; the list is empty otherwise. An atom with two or more connectors keeps a placeholder for each of them, with or without a partner, and the position of such a connector stays on the bond to its placeholder. A position listed here holds a hydrogen in every molecule, and so does the position of a placeholder that never bonds. The ensemble creator refuses a chiral atom without this attribute: such a graph was written before these positions were stored and has to be rebuilt from its string.
         - **molecular_weight_distribution**: array[float] representing the molecular weight distribution of each stochastic object in the graph. The index of each vector is the stochastic id.
         - **mol_molecular_weight** float Molecular Weight of the total molecular weight in the system from this molecular species. If this is unspecified by the string, negative values are used.
         - **total_molecular_weight** float Molecular Weight of the entire material system, this is equal to the sum **mol_molecular_weight** of the comprising molecules. If only one molecule species is present, they are identical. If this is unspecified by the string, negative values are used.
@@ -1335,6 +1417,9 @@ class GraphCreator:
         - **{transition_role_name}**: int Role of the bond (the ``TransitionRole`` encoding, stable across versions, present on every edge): 0 not a transition; 1 stochastic -- mediated by a bond connector of the managing stochastic object, competes as a weighted option at that level; 2 forced entry -- into a nested stochastic object with no parent bond connector on the path; 3 forced exit -- out of a nested stochastic object through its terminal bond connector with no bond connector of an enclosing object on the path, fires when the instance owning the source finalizes; 4 global -- stochastic id -1. The graph with bond connectors carries 0 on every edge, its transitions are not contracted.
         - **{bond_type_name}**: int Integer category that maps to different bond_types as follows{smi_bond_mapping}. Category 0 is an association edge (e.g. an ion pair with a trailing counterion): the atoms travel together with the unit but share no covalent bond.
         - **{aromatic_name}**: bool Indicates aromatic bonds.
+        - **{cis_trans_mark_name}**: int Cis/trans mark of a directional single bond read from u to v: 0 none, 1 "/", 2 "\\"; the reverse edge carries the opposite mark. On a bond that joins two units it is the mark written in the source unit (the target's when the source wrote none).
+        - **{cis_trans_flip_name}**: int 1 on a bond that joins two units when the target unit wrote the opposite mark on its side of the junction: that unit is placed with all its marks inverted, which keeps the geometry written in both units. 0 otherwise.
+        - **{chiral_neighbor_rank_name}**: [int, int] Position of the bond among the written neighbors of u and of v: 0 the preceding atom, then ring closures, branches and the following atom in writing order. The **{chiral_name}** code of an atom refers to its neighbors sorted by this rank. The bond between an atom and one of its connector placeholders carries the position of that connector; the placeholder's own connector bonds carry 0 on the placeholder's side, so the position is stored once.
 
         The graph carries the G2RINS string it was generated from as the
         graph-level attribute **g2rins_string**, and a mapping from unit_id to
@@ -1366,26 +1451,8 @@ class GraphCreator:
         internal placeholder; False identifies a user wildcard, which can be
         parsed and exported but cannot be used for ensemble generation. Older
         graphs without zero-number nodes may omit this attribute.
-
-        Isotope, chirality and cis/trans symbols are parsed but not encoded yet:
-        a string that writes them emits the ``IsomerSymbolsNotInGraph`` warning.
         """
-        kinds = self._written_isomer_symbols()
-        if kinds:
-            warnings.warn(IsomerSymbolsNotInGraph(kinds), stacklevel=2)
         return self._build_generative_graph(include_bond_connectors, return_extra_graph_info)
-
-    def _written_isomer_symbols(self) -> list[str]:
-        """Kinds of isomer symbols the string writes, in a fixed order (isotope, chirality, cis/trans); empty when it writes none."""
-        atoms = [data.get("obj") for _node, data in self._g.nodes(data=True)]
-        kinds = []
-        if any(getattr(atom, "isotope", None) is not None for atom in atoms):
-            kinds.append("isotope")
-        if any(getattr(atom, "chiral", None) is not None for atom in atoms):
-            kinds.append("chirality")
-        if any(str(data.get(_BOND_TYPE_NAME, "")) in _CIS_TRANS_SYMBOLS for _u, _v, data in self._g.edges(data=True)):
-            kinds.append("cis/trans")
-        return kinds
 
     def _build_generative_graph(self, include_bond_connectors, return_extra_graph_info):
         from .distribution import StochasticDistribution
@@ -1412,6 +1479,24 @@ class GraphCreator:
             except KeyError:
                 pass
 
+        # Written degree of each atom: its distinct bond ranks (alternative connectors share one) plus the bracket H count.
+        # It is counted in the graph that still has its bond connectors. A connector without a partner leaves no edge once
+        # the connectors are removed, and its position still counts: both graph forms must give an atom the same class.
+        ranks_at_node = defaultdict(set)
+        # Keep each site's own direction. After contraction a junction mark
+        # can come from either partner and cannot recover the written unit.
+        connector_marks = {}
+        for u, v, edge in graph_with_bond_connectors.edges(data=True):
+            if v in self._bc_idx_set and u not in self._bc_idx_set and edge.get(_CIS_TRANS_MARK_NAME):
+                connector_marks[u] = edge[_CIS_TRANS_MARK_NAME]
+        kept_ranks_at_node = defaultdict(set)  # the positions that still have an edge in the graph that is returned
+        for ranks, edges in ((ranks_at_node, graph_with_bond_connectors.edges(data=True)), (kept_ranks_at_node, graph.edges(data=True))):
+            for u, v, d in edges:
+                if _CHIRAL_NEIGHBOR_RANK_NAME in d and str(d.get(_BOND_TYPE_NAME, "")) != ".":
+                    ranks[u].add(d[_CHIRAL_NEIGHBOR_RANK_NAME][0])
+                    ranks[v].add(d[_CHIRAL_NEIGHBOR_RANK_NAME][1])
+
+        lone_pair_candidates = []
         for node, data in graph.nodes(data=True):
             obj = data["obj"]
             try:
@@ -1444,6 +1529,27 @@ class GraphCreator:
                 charge = obj.charge
             except AttributeError:
                 charge = float("nan")
+
+            chiral = 0
+            chiral_spec = getattr(obj, "chiral", None)
+            if chiral_spec is not None:
+                h_count = getattr(obj, "h_count", None)
+                bracket_h = h_count.num if h_count is not None else 0
+                unit_text = data.get("token_text", self.text)
+                degree = len(ranks_at_node[node]) + bracket_h
+                chiral = chiral_spec.code(degree, str(obj), unit_text)
+                if len(ranks_at_node[node]) < 3:
+                    # Two bonds and one bracket H can describe a secondary phosphine.
+                    # Check the valence once the graph carries numeric bond orders.
+                    if bracket_h != 1:
+                        raise InconsistentChiralityClass(str(chiral_spec), str(obj), degree, unit_text)
+                    lone_pair_candidates.append((node, chiral_spec, obj, degree, unit_text))
+                # Three neighbors and no bracket H: a lone pair. With nothing written before the atom, its place is
+                # read differently (RDKit puts it after the bonds, a bracket H would come first): refused.
+                if chiral in (1, 2) and len(ranks_at_node[node]) == 3 and bracket_h == 0 and 0 not in ranks_at_node[node]:
+                    raise UnsupportedChiralLonePairPosition(obj, data.get("token_text", self.text))
+            isotope_spec = getattr(obj, "isotope", None)
+            isotope = isotope_spec.num_nuclei if isotope_spec is not None else 0
 
             # Explicit hydrogen count of AROMATIC bracket atoms that write one
             # (e.g. [nH]). Only aromatic atoms need this: it is the one case where
@@ -1509,6 +1615,8 @@ class GraphCreator:
                     _AROMATIC_NAME: aromatic,
                     "charge": charge,
                     "num_explicit_h": int(num_explicit_h),
+                    _CHIRAL_NAME: chiral,
+                    _ISOTOPE_NAME: isotope,
                     "molecular_weight_distribution": MW_distribution_array,
                     "mol_molecular_weight": mol_molecular_weight,
                     "total_molecular_weight": total_molecular_weight,
@@ -1519,6 +1627,14 @@ class GraphCreator:
                     "stochastic_id_tree": stochastic_id_tree,
                 },
             )
+            # The one connector of an atom leaves no edge when it has no partner (an atom with several connectors
+            # keeps a placeholder for each). On a chiral atom its written position is kept here, so the sampler knows
+            # where the hydrogen stands among the neighbors. Every chiral atom carries the list, empty or not: its
+            # absence marks a graph written before the positions were stored.
+            if chiral:
+                generative_graph.nodes[node][_CHIRAL_UNPAIRED_RANKS_NAME] = sorted(ranks_at_node[node] - kept_ranks_at_node[node])
+            if node in connector_marks:
+                generative_graph.nodes[node][_CONNECTOR_MARK_NAME] = connector_marks[node]
 
         for u, v, _k, d in graph.edges(keys=True, data=True):
 
@@ -1534,8 +1650,18 @@ class GraphCreator:
             else:
                 d[_BOND_TYPE_NAME] = 1
             d.setdefault(_AROMATIC_NAME, False)
+            d.setdefault(_CIS_TRANS_MARK_NAME, 0)
+            d.setdefault(_CIS_TRANS_FLIP_NAME, 0)
+            d.setdefault(_CHIRAL_NEIGHBOR_RANK_NAME, [0, 0])
 
             generative_graph.add_edge(u, v, **d)
+
+        if lone_pair_candidates:
+            from .ensemble_creator import _holds_hydrogen_and_lone_pair
+
+            for node, mark, atom, degree, unit_text in lone_pair_candidates:
+                if not _holds_hydrogen_and_lone_pair(generative_graph, node):
+                    raise InconsistentChiralityClass(str(mark), str(atom), degree, unit_text)
 
         if not include_bond_connectors:
             for node in generative_graph.nodes():
@@ -1687,9 +1813,6 @@ class GraphCreator:
         Load the graph back with
         ``networkx.node_link_graph(json.load(fp)["graph"], edges="edges")``.
         """
-        kinds = self._written_isomer_symbols()
-        if kinds:
-            warnings.warn(IsomerSymbolsNotInGraph(kinds), stacklevel=2)
         data = generative_graph_json_data(self._build_generative_graph(include_bond_connectors=False, return_extra_graph_info=False))
         with open(filename, "w") as file_handle:
             json.dump(data, file_handle, indent=2)
@@ -1774,7 +1897,9 @@ class GraphCreator:
 
         With ``include_bond_connectors=False`` (default) descriptors are removed
         first, so a descriptor embedded between two unit atoms raises
-        UnsupportedBondDescriptor here as it does for generation and JSON export;
+        UnsupportedBondDescriptor here as it does for generation and JSON export,
+        and two descriptors at one written position of a chiral atom raise
+        UnsupportedChiralConnectorPosition;
         pass ``include_bond_connectors=True`` to draw the raw parsed graph.
 
         Parameters
@@ -1894,9 +2019,6 @@ class GraphCreator:
     def get_ensemble_creator(self):
         """Build an ensemble creator from the graph without bond connectors.
 
-        Isotope, chirality and cis/trans symbols are not applied yet: a string
-        that writes them emits ``IsomerSymbolsIgnoredInGeneration``.
-
         Raises:
             UnsupportedWildcardGeneration: The input contains a user-written
                 wildcard atom. Parsing and graph export remain supported;
@@ -1904,7 +2026,4 @@ class GraphCreator:
         """
         from .ensemble_creator import EnsembleCreator
 
-        kinds = self._written_isomer_symbols()
-        if kinds:
-            warnings.warn(IsomerSymbolsIgnoredInGeneration(kinds), stacklevel=2)
         return EnsembleCreator(self._build_generative_graph(include_bond_connectors=False, return_extra_graph_info=False))
