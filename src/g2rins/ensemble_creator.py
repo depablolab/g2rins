@@ -1233,6 +1233,63 @@ def _sample_chain_batch(atom_graph, chain_jobs, molecule_format, collect_info, m
     return batch
 
 
+def _invert_cis_trans_marks(graph):
+    """Turn every cis/trans mark of a graph round, on its bonds and at its connectors. Each double bond keeps its geometry."""
+    for _node, data in graph.nodes(data=True):
+        if data.get(_CONNECTOR_MARK_NAME):
+            data[_CONNECTOR_MARK_NAME] = 3 - data[_CONNECTOR_MARK_NAME]
+    for _u, _v, bond in graph.edges(data=True):
+        if bond.get(_CIS_TRANS_MARK_NAME):
+            bond[_CIS_TRANS_MARK_NAME] = 3 - bond[_CIS_TRANS_MARK_NAME]
+
+
+def _leave_mark_to_atom(graph, placeholder):
+    """A connector placeholder that is removed without having bonded leaves its cis/trans mark to the atom behind it."""
+    mark = graph.nodes[placeholder].get(_CONNECTOR_MARK_NAME)
+    if mark:
+        (atom,) = graph.neighbors(placeholder)
+        graph.nodes[atom][_CONNECTOR_MARK_NAME] = mark
+
+
+def _move_marks_of_open_connectors(graph, name=lambda node: node):
+    """
+    Keep the double-bond geometry that was written at a connector without a bond in this graph.
+
+    The hydrogen of such a site has no bond that could carry the mark. The other substituent of the double bond takes it,
+    read the opposite way. If that bond has a mark already, as the junction of a connector that did bond has, nothing is
+    done. `name` gives the name that `cis_trans_from` uses for a node of this graph.
+
+    The other substituent can be an atom of a second double bond, which reads the moved mark too. The marks beyond that
+    bond are turned round if they disagree with it. If only the far end of the second double bond is marked, its geometry
+    is not specified and has to stay so: the mark is not moved.
+    """
+
+    def is_double(bond):
+        return bond.get(_BOND_TYPE_NAME, 1) == 2 and not bond.get(_AROMATIC_NAME)
+
+    for atom, data in graph.nodes(data=True):
+        mark = data.get(_CONNECTOR_MARK_NAME)
+        if not mark or graph.degree(atom) != 2:
+            continue
+        others = [(neighbor, bond) for _atom, neighbor, bond in graph.edges(atom, data=True) if not is_double(bond)]
+        if len(others) != 1 or others[0][1].get(_CIS_TRANS_MARK_NAME):
+            continue
+        ((neighbor, bond),) = others
+        around = [(end, other) for _neighbor, end, other in graph.edges(neighbor, data=True)]
+        far_ends = [end for end, other in around if is_double(other)]
+        if far_ends:
+            marks = {other[_CIS_TRANS_MARK_NAME] if other[_CIS_TRANS_FROM_NAME] == name(neighbor) else 3 - other[_CIS_TRANS_MARK_NAME] for _end, other in around if other.get(_CIS_TRANS_MARK_NAME)}
+            if mark in marks:
+                beyond = nx.node_connected_component(nx.restricted_view(graph, [], [(atom, neighbor)]), neighbor)
+                if atom in beyond:
+                    continue
+                _invert_cis_trans_marks(graph.subgraph(beyond))
+            elif not marks and any(other.get(_CIS_TRANS_MARK_NAME) for _far, _end, other in graph.edges(far_ends, data=True)):
+                continue
+        bond[_CIS_TRANS_MARK_NAME] = 3 - mark
+        bond[_CIS_TRANS_FROM_NAME] = name(atom)
+
+
 class _PartialAtomGraph:
     # Ordered, so copied chain attributes keep one key order across processes.
     _ATOM_ATTRS = ("atomic_num", _CONNECTOR_PLACEHOLDER_NAME, _AROMATIC_NAME, "charge", "num_explicit_h", _CHIRAL_NAME, _ISOTOPE_NAME)
@@ -1301,8 +1358,6 @@ class _PartialAtomGraph:
         # The incoming pieces take the next unit numbers, as their atoms take the next ids.
         for _node, data in other_graph.nodes(data=True):
             data[_UNIT_INDEX_NAME] += self._next_unit_index
-            if marks_inverted and data.get(_CONNECTOR_MARK_NAME):
-                data[_CONNECTOR_MARK_NAME] = 3 - data[_CONNECTOR_MARK_NAME]
         self._next_unit_index += other._next_unit_index
         # The junction takes one written position at each end and its mark is read from the source atom. A placeholder
         # already holds the position of its connector at its atom; it only records which atom the connector reached.
@@ -1320,9 +1375,7 @@ class _PartialAtomGraph:
                 neighbors[data[_CHIRAL_SLOT_NAME][rank]] = partner
                 data[_CHIRAL_NEIGHBORS_NAME] = neighbors
         if marks_inverted:
-            for _u, _v, d in other_graph.edges(data=True):
-                if d.get(_CIS_TRANS_MARK_NAME):
-                    d[_CIS_TRANS_MARK_NAME] = 3 - d[_CIS_TRANS_MARK_NAME]
+            _invert_cis_trans_marks(other_graph)
         other_open_half_bond_map = {}
         for stochastic_id in other._open_half_bond_map:
             for half_bond in other._open_half_bond_map[stochastic_id]:
@@ -1471,7 +1524,7 @@ class _PartialAtomGraph:
         def add_node(node_idx):
             template_atom = self.generative_graph.nodes[node_idx]
             data = self.gen_node_attr_to_atom_attr(template_atom)
-            if self.collect_info and _CONNECTOR_MARK_NAME in template_atom:
+            if _CONNECTOR_MARK_NAME in template_atom:
                 data[_CONNECTOR_MARK_NAME] = template_atom[_CONNECTOR_MARK_NAME]
             # The integer key 1 and the string key "1" have the same origin_idx.
             # Read the position using the original key.
@@ -4121,13 +4174,18 @@ class EnsembleCreator:
         # In a neighbor list a placeholder gives way to the atom its connector reached, or to an open position.
         phantom_partner = {node: partial_atom_graph.atom_graph.nodes[node].get(_REALIZED_PARTNER_NAME) for node in phantom_nodes}
         for _node, data in partial_atom_graph.atom_graph.nodes(data=True):
-            data.pop(_CONNECTOR_MARK_NAME, None)
             if _CHIRAL_NEIGHBORS_NAME in data:
                 data[_CHIRAL_NEIGHBORS_NAME] = [phantom_partner.get(neighbor, neighbor) for neighbor in data[_CHIRAL_NEIGHBORS_NAME]]
                 del data[_CHIRAL_SLOT_NAME]
+        for phantom_node, partner in phantom_partner.items():
+            if partner is None:
+                _leave_mark_to_atom(partial_atom_graph.atom_graph, phantom_node)
 
         # Remove all zero nodes
         partial_atom_graph.atom_graph.remove_nodes_from(phantom_nodes)
+        _move_marks_of_open_connectors(partial_atom_graph.atom_graph)
+        for _node, data in partial_atom_graph.atom_graph.nodes(data=True):
+            data.pop(_CONNECTOR_MARK_NAME, None)
 
         # Reconcile hydrogen credits with the FINAL realized connectivity:
         # phantom collapse can close cliques with extra bonds, and any bond
@@ -4235,11 +4293,16 @@ class EnsembleCreator:
         only remaining marker of its split site, so it stays as an unmapped dummy:
         removing it would render an interior fragment as a complete small
         molecule with phantom hydrogens (a divalent carbanion as methanide).
+        The dummy's bond takes the cis/trans mark written at its connector. The
+        mark of a connector that shows no bond in the fragment moves to the
+        other substituent of the double bond, as at an open chain end.
         """
         for sequence in sequences:
             for unit_graph in sequence:
                 phantom_nodes = {node for node, data in unit_graph.nodes(data=True) if _is_connector_placeholder(data) and "connection" not in data}
                 inactive_nodes = {node for node in phantom_nodes if origin_bond_id.get(unit_graph.nodes[node]["origin_idx"]) is None}
+                for node in inactive_nodes:
+                    _leave_mark_to_atom(unit_graph, node)
                 unit_graph.remove_nodes_from(inactive_nodes)
                 phantom_nodes.difference_update(inactive_nodes)
                 for component in list(nx.connected_components(unit_graph.subgraph(phantom_nodes))):
@@ -4272,6 +4335,11 @@ class EnsembleCreator:
                         ]
                     if connection_edges:
                         unit_graph.remove_nodes_from(component)
+                    else:
+                        for phantom_node in component:
+                            if unit_graph.nodes[phantom_node].get(_CONNECTOR_MARK_NAME):
+                                unit_graph.edges[real_anchor, phantom_node].update({_CIS_TRANS_MARK_NAME: unit_graph.nodes[phantom_node][_CONNECTOR_MARK_NAME], _CIS_TRANS_FROM_NAME: real_anchor})
+                _move_marks_of_open_connectors(unit_graph)
 
     @staticmethod
     def _unit_graph_with_stars(unit_graph, origin_bond_id, origin_bond_order, origin_rank=None):
@@ -4283,7 +4351,8 @@ class EnsembleCreator:
         sequence stub, a star is a non-ring dummy. Its bond carries the
         cis/trans mark the unit wrote at that site. Bond ids deliberately remain
         on placeholder nodes in the generative graph and its JSON export.
-        Internal placeholders without a bond id cannot bond and are omitted. A
+        Internal placeholders without a bond id cannot bond and are omitted; the
+        mark written at such a site goes to the other substituent. A
         phantom already stands in its atom's neighbor list. A new star takes the
         place of the inter-unit bond it stands in for, so a chiral connection atom
         keeps its configuration (position 0 when no map is given).
@@ -4316,7 +4385,9 @@ class EnsembleCreator:
                 # A split atom's static edge to its phantom stands for the junction; add_edge updates it.
                 star_graph.add_edge(anchor, star_node, **star_bond)
             elif _is_connector_placeholder(data):
+                _leave_mark_to_atom(star_graph, node)
                 star_graph.remove_node(node)
+        _move_marks_of_open_connectors(star_graph, name=lambda node: (star_graph.nodes[node][_UNIT_INDEX_NAME], star_graph.nodes[node][_UNIT_ATOM_NAME]))
         return star_graph
 
     @staticmethod

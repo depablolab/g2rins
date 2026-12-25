@@ -339,6 +339,25 @@ def test_unit_cut_on_a_double_bond_keeps_its_configuration(text, reference, star
     assert _canonical(result.chains[0]) == _canonical(start + unit.replace("@", mark) * count + end)
 
 
+@pytest.mark.parametrize("mark", ["@@", "@"], ids=["split_cw", "split_ccw"])
+def test_split_stereocentre_beside_a_double_bond_site_keeps_its_configuration(mark):
+    """One repeat unit with a stereocentre that carries two connectors and a third connector written with a double bond.
+
+    The unit is made up, not a known polymer: it joins the bond order of a site and the configuration of a split atom.
+    """
+    creator = _make_creator(f"{{[] [<][C{mark}]([>])(F)C=[>1]; Br[>]; [<]Cl, [<1]=C []}}|uniform(3000,3060)|")
+    result = creator.create_ensemble(1, output_format="smiles", ensemble_info=True, seed=0)
+    assert _canonical(result.units["R0"]["psmiles"]) == _canonical(f"[*:3][C{mark}]([*:2])(F)C=[*:1]")
+    assert _canonical(result.units["T1"]["psmiles"]) == _canonical("[*:1]=C")
+    _assert_public_unit_contract(creator, result)
+    count = result.units["R0"]["count"]
+    assert count >= 45
+    by_hand = "Cl"
+    for _ in range(count):
+        by_hand = f"[C{mark}]({by_hand})(F)C=C"
+    assert _canonical(result.chains[0]) == _canonical("Br" + by_hand)
+
+
 @pytest.mark.parametrize("text", [PEI, PARTNERLESS_REPEAT, BRANCHED_POLYENE], ids=["active-sites", "inactive-site", "double-bond-site"])
 def test_unit_star_renderer_does_not_mutate_sampled_snapshot(text):
     creator = _make_creator(text)

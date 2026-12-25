@@ -250,7 +250,13 @@ def mol_graph_to_rdkit_mol(mol_graph, kekulize=True):
             without_order.add(graph_idx)
         elif code:
             mol_idx = graph_idx_to_mol_idx[graph_idx]
-            klass = _apply_chirality(mol, mol_idx, code, neighbor_ranks.get(mol_idx, []), Chem)
+            ranks = neighbor_ranks.get(mol_idx, [])
+            listed = neighbor_names[graph_idx]
+            if len(ranks) == 2 and len(listed) == 4 and "implicit" in listed:
+                # A lone pair beside an empty position: RDKit reads the hydrogen there after the two bonds, the lone pair last.
+                lone_pair = listed.index("implicit")
+                ranks = [*ranks, *(position for position in range(4) if position not in ranks and position != lone_pair), lone_pair]
+            klass = _apply_chirality(mol, mol_idx, code, ranks, Chem)
             if klass is not None:
                 not_applied.add(klass)
     for klass in sorted(not_applied):

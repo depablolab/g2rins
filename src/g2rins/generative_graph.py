@@ -745,6 +745,27 @@ class _PartialGraph:
         return self.g.nodes[idx]
 
 
+def _implied_connector_mark(graph, site, connector):
+    """
+    Cis/trans mark of a connector bond that was written without one, read from its atom toward the connector; 0 for none.
+
+    At an atom of a double bond the mark may stand on the other substituent instead, which is read the opposite way.
+    `site` is the atom, or the placeholder that holds this connector of an atom with several connectors. A placeholder's
+    own bond to a connector carries the written symbols, not its bond to the atom.
+    """
+    atom = graph.nodes[site].get("stand_in_for", site)
+    bonds = []
+    for _atom, neighbor, bond in graph.out_edges(atom, data=True):
+        if graph.nodes[neighbor].get(_CONNECTOR_PLACEHOLDER_NAME):
+            bonds += [data for _placeholder, end, data in graph.out_edges(neighbor, data=True) if neighbor != site and end != atom]
+        elif neighbor != connector:
+            bonds.append(bond)
+    if not any(str(bond.get(_BOND_TYPE_NAME, "")) == "=" for bond in bonds):
+        return 0
+    marks = {3 - bond[_CIS_TRANS_MARK_NAME] for bond in bonds if bond.get(_CIS_TRANS_MARK_NAME)}
+    return marks.pop() if len(marks) == 1 else 0
+
+
 def _docstring_format(*args, **kwargs):
     def dec(obj):
         obj.__doc__ = obj.__doc__.format(*args, **kwargs)
@@ -1083,6 +1104,13 @@ class GraphCreator:
                 # placed with all its marks inverted (cis_trans_flip), which keeps the double-bond geometry written in both units.
                 source_mark = self.data_path[0].get(_CIS_TRANS_MARK_NAME, 0)
                 target_mark = self.data_path[-1].get(_CIS_TRANS_MARK_NAME, 0)
+                # A side that marks only the other substituent of its double bond implies a mark here, which has to agree too.
+                if target_mark and not source_mark:
+                    source_mark = _implied_connector_mark(graph, *self.edge_path[0][:2])
+                elif source_mark and not target_mark:
+                    connector, site = self.edge_path[-1][:2]
+                    implied = _implied_connector_mark(graph, site, connector)
+                    target_mark = 3 - implied if implied else 0
                 data[_CIS_TRANS_MARK_NAME] = source_mark or target_mark
                 data[_CIS_TRANS_FLIP_NAME] = int(bool(source_mark and target_mark and source_mark != target_mark))
                 # The ranks at the two atoms of the path are the ranks the merged bond gets.
@@ -1395,7 +1423,7 @@ class GraphCreator:
         - **{aromatic_name}**: bool Indicating the aromaticity of the atom.
         - **charge**: float Nominal charge (not partial charge in Force-Fields) in elementary unit *e*.
         - **{chiral_name}**: int Tetrahedral configuration, 0 unspecified, 1 @ or @TH1, 2 @@ or @TH2. The code is read against the atom's neighbors sorted by **{chiral_neighbor_rank_name}**.
-        - **connector_cis_trans_mark**: int On a marked connection site, the unit's own direction read from its atom toward its connector (1 for slash, 2 for backslash). Unit P-SMILES uses this mark on the mapped star.
+        - **connector_cis_trans_mark**: int On a marked connection site, the unit's own direction read from its atom toward its connector (1 for slash, 2 for backslash). Unit P-SMILES uses this mark on the mapped star. A connector that does not bond leaves its mark to the other substituent of the double-bond atom, which is read the opposite way.
         - **{isotope_name}**: int Mass number written for the atom ([13C] gives 13); 0 when unspecified.
         - **chiral_unpaired_ranks**: [int] On every chiral atom: the written positions, among the atom's neighbors, of the connectors that leave no edge in this graph. That is the one connector of an atom when it has no partner in the string; the list is empty otherwise. An atom with two or more connectors keeps a placeholder for each of them, with or without a partner, and the position of such a connector stays on the bond to its placeholder. A position listed here holds a hydrogen in every molecule, and so does the position of a placeholder that never bonds. The ensemble creator refuses a chiral atom without this attribute: such a graph was written before these positions were stored and has to be rebuilt from its string.
         - **molecular_weight_distribution**: array[float] representing the molecular weight distribution of each stochastic object in the graph. The index of each vector is the stochastic id.
@@ -1417,8 +1445,8 @@ class GraphCreator:
         - **{transition_role_name}**: int Role of the bond (the ``TransitionRole`` encoding, stable across versions, present on every edge): 0 not a transition; 1 stochastic -- mediated by a bond connector of the managing stochastic object, competes as a weighted option at that level; 2 forced entry -- into a nested stochastic object with no parent bond connector on the path; 3 forced exit -- out of a nested stochastic object through its terminal bond connector with no bond connector of an enclosing object on the path, fires when the instance owning the source finalizes; 4 global -- stochastic id -1. The graph with bond connectors carries 0 on every edge, its transitions are not contracted.
         - **{bond_type_name}**: int Integer category that maps to different bond_types as follows{smi_bond_mapping}. Category 0 is an association edge (e.g. an ion pair with a trailing counterion): the atoms travel together with the unit but share no covalent bond.
         - **{aromatic_name}**: bool Indicates aromatic bonds.
-        - **{cis_trans_mark_name}**: int Cis/trans mark of a directional single bond read from u to v: 0 none, 1 "/", 2 "\\"; the reverse edge carries the opposite mark. On a bond that joins two units it is the mark written in the source unit (the target's when the source wrote none).
-        - **{cis_trans_flip_name}**: int 1 on a bond that joins two units when the target unit wrote the opposite mark on its side of the junction: that unit is placed with all its marks inverted, which keeps the geometry written in both units. 0 otherwise.
+        - **{cis_trans_mark_name}**: int Cis/trans mark of a directional single bond read from u to v: 0 none, 1 "/", 2 "\\"; the reverse edge carries the opposite mark. On a bond that joins two units it is the mark of the source unit (the target's when the source has none). If only one of the two units wrote a mark at its connector, the mark of the other unit is the one implied by the other substituent of its double-bond atom.
+        - **{cis_trans_flip_name}**: int 1 on a bond that joins two units when the target unit has the opposite mark on its side of the junction: that unit is placed with all its marks inverted, which keeps the geometry written in both units. 0 otherwise.
         - **{chiral_neighbor_rank_name}**: [int, int] Position of the bond among the written neighbors of u and of v: 0 the preceding atom, then ring closures, branches and the following atom in writing order. The **{chiral_name}** code of an atom refers to its neighbors sorted by this rank. The bond between an atom and one of its connector placeholders carries the position of that connector; the placeholder's own connector bonds carry 0 on the placeholder's side, so the position is stored once.
 
         The graph carries the G2RINS string it was generated from as the

@@ -530,6 +530,78 @@ def test_diene_polymer_has_one_double_bond_geometry(name):
     assert _double_bonds(mol) == expected
 
 
+# Poly(phenylacetylene) of about 5 kg/mol. Rhodium catalysts give the cis-transoidal chain; the trans chain is written here as
+# its isomer. The chain starts with the triphenylvinyl group of the vinyl-rhodium initiator [(tfb)Rh(CPh=CPh2)(PPh3)], which
+# polymerizes phenylacetylene in a living way (Kobunshi Ronbunshu 2007, 64, 643), and ends with a hydrogen. A cis unit is an
+# E double bond, because the phenyl group ranks above the chain.
+#
+# No polymer of POLYMERS reaches these junctions: here both ends of a unit are atoms of its double bond. For each geometry,
+# every case is the same chain with the marks written in another place: geometry, repeat unit, initiator, terminators.
+TRIPHENYLVINYL = "C(c1ccccc1)(=C(c1ccccc1)c1ccccc1)"
+POLY_PHENYLACETYLENE = {
+    # The mark stands on the phenyl group, and the last unit is written out as a styryl end.
+    "cis-mark-on-phenyl": ("E", r"[<]/C=C(/c1ccccc1)[>]", TRIPHENYLVINYL + "[>]", r"[<]/C=C/c1ccccc1"),
+    "cis-grown-from-the-styryl-end": ("E", r"[<]/C=C(/c1ccccc1)[>]", r"[<]/C=C/c1ccccc1", TRIPHENYLVINYL + "[>]"),
+    "cis-from-the-phenyl-carbon": ("E", r"[>]C(\c1ccccc1)=C/[<]", TRIPHENYLVINYL + "[>]", r"[<]/C=C/c1ccccc1"),
+    "trans-mark-on-phenyl": ("Z", r"[<]/C=C(\c1ccccc1)[>]", TRIPHENYLVINYL + "[>]", r"[<]\C=C/c1ccccc1"),
+    # The phenyl group has a connector of its own, and the mark stands there.
+    "cis-mark-on-phenyl-connector": ("E", r"[<]/C=C(/[>1])[>]", TRIPHENYLVINYL + "[>]", r"[<]/C=C/c1ccccc1, [<1]c1ccccc1"),
+    "trans-mark-on-phenyl-connector": ("Z", r"[<]/C=C(\[>1])[>]", TRIPHENYLVINYL + "[>]", r"[<]\C=C/c1ccccc1, [<1]c1ccccc1"),
+    # The mark stands on the connector toward the next unit, which stays open at the last unit and holds its hydrogen.
+    "cis-open-end": ("E", r"[<]/C=C(c1ccccc1)\[>]", TRIPHENYLVINYL + "[>]", ""),
+    "trans-open-end": ("Z", r"[<]/C=C(c1ccccc1)/[>]", TRIPHENYLVINYL + "[>]", ""),
+    "cis-open-end-phenyl-connector": ("E", r"[<]/C=C(\[>])[>1]", TRIPHENYLVINYL + "[>]", "[<1]c1ccccc1"),
+    "trans-open-end-phenyl-connector": ("Z", r"[<]/C=C(/[>])[>1]", TRIPHENYLVINYL + "[>]", "[<1]c1ccccc1"),
+}
+
+
+@pytest.mark.parametrize("name", list(POLY_PHENYLACETYLENE))
+def test_poly_phenylacetylene_keeps_its_geometry_wherever_the_mark_is_written(name):
+    """The chain is the one written by hand with a mark on every backbone bond, up to and including its last unit."""
+    Chem = pytest.importorskip("rdkit.Chem")
+    geometry, unit, initiator, terminators = POLY_PHENYLACETYLENE[name]
+    graph = _sample(f"{{[] {unit}; {initiator}; {terminators} []}}|uniform(5400,5500)|")
+    # 20 heavy atoms in the triphenylvinyl group, 8 in every unit
+    count, rest = divmod(sum(1 for _node, data in graph.nodes(data=True) if data["atomic_num"] > 1) - 20, 8)
+    assert rest == 0 and count >= 50
+    # Along the chain a trans unit keeps the direction of the mark and a cis unit turns it round.
+    chain, mark = TRIPHENYLVINYL, "/"
+    for _ in range(count):
+        chain += f"{mark}C=C(c1ccccc1)"
+        if geometry == "E":
+            mark = {"/": "\\", "\\": "/"}[mark]
+    assert _canonical(graph) == _written(f"{chain}{mark}[H]")
+    # The double bond of the triphenylvinyl group has no geometry.
+    assert _double_bonds(Chem.RemoveHs(g2rins.mol_graph_to_rdkit_mol(graph))) == {geometry: count, "none": 1}
+    assert not any("connector_cis_trans_mark" in data for _node, data in graph.nodes(data=True))
+
+
+@pytest.mark.parametrize("unit", [r"[<]/C(C)=C\CC[>]", r"[<]/C(C)=C/CC[>]"], ids=["cis-1,4-PI", "trans-1,4-PI"])
+def test_open_connector_at_the_methyl_carbon_of_polyisoprene_keeps_the_geometry(unit):
+    """1,4-Polyisoprene cut at its double bond: the first unit holds a hydrogen where its connector, and the mark, was written."""
+    graph = _sample(f"{{[] {unit}; [<]CCCC; []}}|uniform(3400,3460)|")
+    count = _unit_count(graph, unit, "[H]", "CCCC")
+    assert count >= 45
+    assert _canonical(graph) == _written(_repeated(unit, count, "[H]", "CCCC"))
+
+
+def test_open_end_next_to_a_conjugated_side_group_keeps_the_geometry_of_both():
+    """The last unit of a cis polyacetylene whose side groups have a double bond next to the backbone.
+
+    This polymer, of 3-methyl-3-penten-1-yne, is made up: no other string here has a second double bond at an open end.
+    The mark of the open connector moves to the bond between the two double bonds, and both have to agree with it.
+    """
+    Chem = pytest.importorskip("rdkit.Chem")
+    for side_group in (r"C(/C)=C/C", r"C(\C)=C\C", r"C(C)=C/C"):
+        graph = _sample(rf"{{[] [<]/C=C(\[>]){side_group}; C[>]; []}}|uniform(1180,1230)|")
+        count, rest = divmod(sum(1 for _node, data in graph.nodes(data=True) if data["atomic_num"] > 1) - 1, 6)
+        assert rest == 0 and count >= 14
+        # In the third string only the far end of the side group is marked, so its double bond has no geometry. It must not
+        # get one from the moved mark: the mark is not moved, and the last double bond of the backbone has no geometry either.
+        expected = {"E": count - 1, "none": count + 1} if side_group == r"C(C)=C/C" else {"E": 2 * count}
+        assert _double_bonds(Chem.RemoveHs(g2rins.mol_graph_to_rdkit_mol(graph))) == expected, side_group
+
+
 # SMILES as PubChem gives them: L-lactide (3S,6S) is CID 107983, D-lactide (3R,6R) is CID 5325924 and meso-lactide (3R,6S) is CID 6950374.
 LACTIDES = {"L": "C[C@H]1C(=O)O[C@H](C(=O)O1)C", "D": "C[C@@H]1C(=O)O[C@@H](C(=O)O1)C", "meso": "C[C@@H]1C(=O)O[C@H](C(=O)O1)C"}
 
@@ -674,6 +746,57 @@ def test_sequence_fragments_keep_the_written_configuration(name):
     marked = [_written(fragment) for group in _sequences(_polymer(name)) for fragment in group if "@" in fragment or "/" in fragment]
     assert len(marked) >= 12
     assert set(marked) == {by_hand}
+
+
+@pytest.mark.parametrize("mark", ["\\", "/"], ids=["cis-1,4-PI", "trans-1,4-PI"])
+def test_fragments_of_polyisoprene_cut_at_its_double_bond_keep_the_geometry(mark):
+    """Polyisoprene from sec-butyllithium, ended by a proton, with every unit cut at C(CH3) and a mark on its connector.
+
+    A fragment shows a hydrogen at that connector: the repeat unit is 2-pentene and the end group 2-butene, each with
+    the geometry it has in the chain.
+    """
+    unit, end = f"[<]/C(C)=C{mark}CC[>]", f"[<]/C(C)=C{mark}C"
+    text = f"{{[] {unit}; CCC(C)C[>]; {end} []}}|uniform(3400,3460)|"
+    # The chain by hand has its units cut between two methylene groups, so the end group completes one more unit.
+    graph = _sample(text)
+    isoprene = f"[<]C/C(C)=C{mark}C[>]"
+    count = _unit_count(graph, isoprene, "CCC(C)", "[H]")
+    assert _canonical(graph) == _written(_repeated(isoprene, count, "CCC(C)", "[H]"))
+    _start, chain = _sequences(text)
+    assert len(chain) == count >= 45
+    assert {_written(fragment) for fragment in chain[:-1]} == {_unit_with_hydrogens(unit)}
+    assert _written(chain[-1]) == _unit_with_hydrogens(end)
+
+
+@pytest.mark.parametrize("mark", ["\\", "/"], ids=["cis-1,4-PI", "trans-1,4-PI"])
+def test_fragment_of_an_atom_with_two_connectors_keeps_the_geometry(mark):
+    """Polyisoprene with its methyl group on a connector of its own: the mark stands on the connector of the chain.
+
+    Each unit is listed with a mapped stub for its methyl group and an unmapped dummy for the next unit. The dummy is the
+    one of the two that takes the mark.
+    """
+    groups = _sequences(f"{{[] [<]CC/C=C([>1]){mark}[>]; CCCC[>]; [<1]C []}}|uniform(1400,1460)|")
+    units = [re.sub(r"\[\*:\d+\]", "[*:1]", fragment) for group in groups for fragment in group if "*:" in fragment and "=" in fragment]
+    assert len(units) >= 15
+    assert {_written(unit) for unit in units} == {_written(f"[H]CC/C=C([*:1]){mark}*")}
+
+
+@pytest.mark.parametrize(("site", "mark"), [("/", "\\"), ("\\", "/")], ids=["cis-1,4-PB", "trans-1,4-PB"])
+def test_mark_at_a_connector_without_a_partner_is_kept(site, mark):
+    """1,4-Polybutadiene with one of its two marks at a site [>1] that nothing in the string can bond to.
+
+    The chain is the one of POLYMERS. The unit pSMILES and the fragments show no bond at that site, so the mark is read
+    from the other connector, in the opposite direction.
+    """
+    text = f"{{[] [<]CC/C=C({site}[>1])[>]; CCC[>]; [<]C []}}|uniform(2700,2750)|"
+    graph = _sample(text)
+    butadiene = f"[<]C/C=C{mark}C[>]"
+    count = _unit_count(graph, butadiene, "CCCC", "[H]")
+    assert count >= 45
+    assert _canonical(graph) == _written(_repeated(butadiene, count, "CCCC", "[H]"))
+    ensemble = g2rins.EnsembleCreator(_graph(text)).create_ensemble(1, output_format="smiles", ensemble_info=True, seed=0)
+    assert _written(ensemble.units["R0"]["psmiles"]) == _written(f"[*:1]CC/C=C{mark}[*:2]")
+    assert {_written(fragment) for group in ensemble.sequences[0] for fragment in group if "=" in fragment} == {_written(f"[H]CC/C=C{mark}*")}
 
 
 def test_initiator_fragment_keeps_a_stereocentre_that_carries_the_stub():
@@ -840,6 +963,37 @@ def test_phosphorus_with_a_hydrogen_and_a_lone_pair_keeps_its_configuration_at_t
         assert Chem.MolToSmiles(mol) == alternating[first]
         assert len(Chem.FindMolChiralCenters(mol, includeUnassigned=True, useLegacyImplementation=False)) == len(phosphorus)
     assert alternating["@"] != alternating["@@"], "the reference must not be its own mirror image"
+
+
+# Phenylphosphine added to 1,4-divinylbenzene (Journal of Polymer Science Part A 1994, 32, 475: a soluble polymer with
+# Mw 20,000 from a small excess of the phosphine). With the phosphine in excess both ends are P-H groups. The paper is cited for
+# the structure only: the chain here has one hand at every phosphorus. The unit is written in two ways, with the outgoing
+# connector before and after the phenyl group, which turns the mark round.
+def _phosphine_units(mark):
+    other = {"@": "@@", "@@": "@"}[mark]
+    return f"[<]CCc1ccc(cc1)CC[P{mark}]([>])c1ccccc1", f"[<]CCc1ccc(cc1)CC[P{other}](c1ccccc1)[>]"
+
+
+@pytest.mark.parametrize("mark", ["@", "@@"])
+def test_phosphorus_with_a_lone_pair_keeps_its_configuration_at_an_open_end(mark):
+    """The last phosphorus has a phenyl group, the chain, a lone pair and a hydrogen in the place of its open connector."""
+    mirror = {"@": "@@", "@@": "@"}[mark]
+    for unit, mirrored_unit in zip(_phosphine_units(mark), _phosphine_units(mirror), strict=True):
+        graph = _sample(f"{{[] {unit}; c1ccccc1P[>]; []}}|uniform(4900,5140)|")
+        count = sum(1 for _node, data in graph.nodes(data=True) if data["atomic_num"] == 15) - 1
+        assert count >= 18
+        by_hand = _written(_repeated(unit, count, "c1ccccc1P", "[H]"))
+        assert by_hand != _written(_repeated(mirrored_unit, count, "c1ccccc1P", "[H]")), "the reference must not be its own mirror image"
+        assert _canonical(graph) == by_hand
+
+
+@pytest.mark.parametrize("mark", ["@", "@@"])
+def test_phosphorus_with_a_lone_pair_keeps_its_configuration_in_the_fragments(mark):
+    """Both ways of writing the unit are listed as one fragment: the unit with a hydrogen at each connector."""
+    for unit in _phosphine_units(mark):
+        _start, chain = _sequences(f"{{[] {unit}; c1ccccc1P[>]; []}}|uniform(4900,5140)|")
+        assert len(chain) >= 18
+        assert {_written(fragment) for fragment in chain} == {_unit_with_hydrogens(_phosphine_units(mark)[0])}
 
 
 def test_mark_on_a_carbon_with_two_neighbors_and_two_hydrogens_is_refused():
