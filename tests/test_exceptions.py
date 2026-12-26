@@ -203,7 +203,14 @@ def test_warn_counterion_fallback_and_imbalance(smi):
         g2rins.G2rins.make(smi).get_graph_creator()
 
 
-@pytest.mark.parametrize("smi", ["{[] [<]=CC[>]; [H][>]; [<][H] []}|gauss(400,10)|", "{[] [$]=CC[$]; [H][$]; [$][H] []}|gauss(400,10)|"])
+@pytest.mark.parametrize(
+    "smi",
+    [
+        "{[] [<]=CC[>]; [H][>]; [<][H] []}|gauss(400,10)|",
+        "{[] [$]=CC[$]; [H][$]; [$][H] []}|gauss(400,10)|",
+        "{[] [<]=CC#[>]; C[>]; [<][H] []}|gauss(500, 50)|",
+    ],
+)
 def test_incompatible_bond_order_at_bond_connectors_raises(smi):
     # Connector paths are merged when the generative graph is requested, so the error surfaces there, not at parse time.
     with pytest.raises(g2rins.exception.IncompatibleBondTypeBondConnector):
@@ -221,6 +228,12 @@ def test_incompatible_bond_order_error_from_a_string_round_trips():
         assert restored.args == diagnostic.args
         assert vars(restored) == vars(diagnostic)
         assert str(restored) == str(diagnostic)
+
+
+def test_bonds_inside_a_unit_build():
+    # The = and # join atoms of the unit; its bond connectors write no bond symbol.
+    smi = "{[] [<]C=CC#C[>]; C[>]; [<][H] []}|gauss(500, 50)|"
+    g2rins.G2rins.make(smi).get_graph_creator().get_generative_graph(include_bond_connectors=False)
 
 
 undefined_distribution = [

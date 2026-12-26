@@ -350,7 +350,7 @@ class _HalfAtomBond:
 class _StochasticObjectTracker:
     def __init__(
         self,
-        generative_graph,
+        sto_gen_id_distribution,
         rng=None,
         path_is_conditional=False,
         zero_support_is_unavoidable=False,
@@ -371,19 +371,13 @@ class _StochasticObjectTracker:
         # But each monomer spawns a new instance of the inner stochastic object. So every "N" has the sto_gen_id of 1, but every monomer has a different stochastic atom id and counting
         self._stochastic_gen_id_to_atom_id = {}
         self._stochastic_atom_id_to_gen_id = OrderedDict()
-        self._sto_gen_id_distribution = {}
+        # {sto_gen_id: distribution}, deserialized once by the EnsembleCreator and only read here.
+        self._sto_gen_id_distribution = sto_gen_id_distribution
         self._sto_atom_id_actual_molw = OrderedDict()
         self._sto_atom_id_expected_molw = OrderedDict()
         self._terminated_sto_atom_ids = set()
         self.parent_map = {}
         self._parent_molw = {}
-
-        for _node_idx, data in generative_graph.nodes(data=True):
-            for index, _stochastic_vector in enumerate(data["molecular_weight_distribution"]):
-                stochastic_vector = _stochastic_vector.copy()
-                distribution = StochasticDistribution.from_serial_vector(stochastic_vector)
-                self._register_sto_gen_id(index, distribution)
-            break
 
     @property
     def sto_atom_id_expected_molw(self):
@@ -441,9 +435,6 @@ class _StochasticObjectTracker:
                 found = True
                 break
         return found
-
-    def _register_sto_gen_id(self, sto_gen_id, distribution):
-        self._sto_gen_id_distribution[sto_gen_id] = distribution
 
     def register_new_atom_instance(self, sto_gen_id, old_atom_id, parent_expected_molw=None, is_nested_parent=False):
         if sto_gen_id > 0:
@@ -1331,6 +1322,11 @@ class _PartialAtomGraph:
         # cost). The tracker (including its forked rng) is still deep-copied.
         memo[id(self.generative_graph)] = self.generative_graph
         memo[id(self.static_graph)] = self.static_graph
+        # Equally read-only: the molar-amount vectors the half-bonds reference and the tracker's distribution table.
+        for _node, data in self.generative_graph.nodes(data=True):
+            memo[id(data["unit_molar_amounts"])] = data["unit_molar_amounts"]
+        distributions = self.stochastic_tracker._sto_gen_id_distribution
+        memo[id(distributions)] = distributions
         new_graph = self.__class__.__new__(self.__class__)
         memo[id(self)] = new_graph
         for key, value in self.__dict__.items():
@@ -1825,7 +1821,7 @@ class _PartialAtomGraph:
         """Build the static fragment that starts at ``source`` under a throwaway tracker, so an
         estimate can read its atoms without touching the sample's tracker or RNG stream."""
         stochastic_object_tracker = _StochasticObjectTracker(
-            self.generative_graph,
+            self.stochastic_tracker._sto_gen_id_distribution,
             estimator_rng,
             path_is_conditional=self.stochastic_tracker.path_is_conditional,
             zero_support_is_unavoidable=(self.stochastic_tracker.zero_support_is_unavoidable),
@@ -2863,6 +2859,7 @@ class EnsembleCreator:
 
         _check_chiral_positions(self._generative_graph)
 
+        self._distributions = self._load_distributions()
         self._static_graph = self._create_static_graph(self.generative_graph)
         # A placeholder is one half of a split atom. Its sole static neighbor
         # must be real, so contraction always has an anchor in every output mode.
@@ -2927,6 +2924,17 @@ class EnsembleCreator:
             False: np.count_nonzero(np.asarray(self._starting_node_weight) > 0.0) > 1,
             True: np.count_nonzero(np.asarray(self._repeat_unit_starting_node_weight) > 0.0) > 1,
         }
+
+    def _load_distributions(self):
+        """Deserialize the per-object molecular-weight distributions from a private copy of the graph's vectors."""
+        nodes = self._generative_graph.nodes
+        if not nodes:
+            return []
+        # The copied graph still shares its vectors with the caller's graph; sampling and export both read this snapshot.
+        serial_vectors = deepcopy(nodes[next(iter(nodes))]["molecular_weight_distribution"])
+        for node in nodes:
+            nodes[node]["molecular_weight_distribution"] = serial_vectors
+        return [StochasticDistribution.from_serial_vector(list(vector)) for vector in serial_vectors]
 
     def _find_statically_empty_nested_mw_sto_gen_ids(self):
         """Find nested MW draws whose truncated support is empty on every chain.
@@ -3607,7 +3615,7 @@ class EnsembleCreator:
             )
 
         stochastic_object_tracker = _StochasticObjectTracker(
-            generative_graph,
+            dict(enumerate(self._distributions)),
             rng,
             path_is_conditional=source_is_conditional,
             zero_support_is_unavoidable=zero_support_is_unavoidable,

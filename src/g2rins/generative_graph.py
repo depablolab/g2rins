@@ -55,7 +55,7 @@ _CHIRAL_NEIGHBOR_RANK_NAME = "chiral_neighbor_rank"
 _CHIRAL_UNPAIRED_RANKS_NAME = "chiral_unpaired_ranks"
 _CIS_TRANS_FLIP_NAME = "cis_trans_flip"
 _NON_STATIC_ATTR = (_PROPAGATION_NAME, _TERMINATION_NAME, _TRANSITION_NAME)
-_STOCHASTIC_TREE_DEPTH = 10
+_STOCHASTIC_TREE_DEPTH = 50
 
 
 def _bond_order(bond_type):
@@ -1347,7 +1347,7 @@ class GraphCreator:
                     traversal_condition = GraphDecider(bc_idx_set, in_idx)
                     non_bond_connector_successor = conditional_traversal(graph, in_idx, traversal_condition)
                     for target in sorted(non_bond_connector_successor, key=_graph_node_order.__getitem__):
-                        all_paths = list(nx.all_simple_edge_paths(graph, in_idx, target))
+                        all_paths = list(nx.all_simple_edge_paths(graph.subgraph(bc_idx_set | {in_idx, target}), in_idx, target))
                         for path in all_paths:
                             bond_connector_path = BondConnectorPath(path, graph)
                             if bond_connector_path.valid(bc_idx):
@@ -1497,7 +1497,7 @@ class GraphCreator:
         generative_graph.graph["g2rins_string"] = self.text
 
         graph_with_bond_connectors = self.g.copy()
-        MW_distribution_array = [StochasticDistribution.get_empty_serial_vector()] * 10
+        MW_distribution_array = [StochasticDistribution.get_empty_serial_vector()] * _STOCHASTIC_TREE_DEPTH
 
         for node, data in graph_with_bond_connectors.nodes(data=True):
             try:
