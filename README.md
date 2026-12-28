@@ -22,6 +22,8 @@ G²RINS encodes repeat units, end groups, connectivity, architecture, compositio
 - Encodes polymer connectivity, architecture, composition, and molecular-weight distributions
 - Converts G²RINS strings into generative graphs
 - Generates molecular ensembles as SMILES strings, RDKit molecules, or molecular graphs
+- Preserves tetrahedral configurations (`@`, `@@`) and cis/trans alkene geometry (`/`, `\`) of stereoregular repeats in sampled chains and unit P-SMILES. Encode an isotactic repeat with one configuration and a syndiotactic repeat with alternating configurations. Write a `/` or `\` on the bond connector of a repeat unit, as in `[<]/C=C/[>]`: a mark written between two stochastic objects, or between a nested object and a bond connector, is dropped without an error or a warning. Written isotopes such as `[13C]` are retained.
+- For a three-neighbor stereocentre with a lone pair, write a neighbor before the centre. A leading centre such as `[S@](C)(=O)CC` raises `UnsupportedChiralLonePairPosition`. If the centre's three bonds are single (a ring P, N or S⁺), keep the ring-closure digit off it: `C[P@]1CCCC1C` comes out as the mirror image of what RDKit reads from the same text, without an error or a warning. Write `C[P@@](C(C)CC1)C1` for the isomer RDKit reads. A ring sulfoxide written with `S=O` is read correctly. Non-tetrahedral atom marks, including square-planar `@SP1`–`@SP3`, raise `InconsistentChiralityClass` during graph generation. Inside a stochastic object either error is raised while the string is read, in the `orig_exc` attribute of a `lark.exceptions.VisitError`.
 
 ---
 

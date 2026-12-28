@@ -1514,19 +1514,102 @@ def test_directional_dead_end_warns_at_parse():
     assert not any(issubclass(w.category, StochasticMissingPath) for w in caught_warnings)
 
 
-def test_too_many_stochastic_objects_raises():
-    """Stochastic-object ids index fixed-size per-node vectors, so an 11th
-    sequential stochastic object cannot be represented: it must raise
-    TooManyStochasticObjects at graph construction instead of the bare
-    IndexError it used to hit; ten still build."""
+def test_too_many_stochastic_objects_raises(monkeypatch):
+    """Stochastic-object ids index fixed-size per-node vectors, so a string
+    with more stochastic objects than the vectors have slots cannot be
+    represented: it must raise TooManyStochasticObjects at graph construction
+    instead of the bare IndexError it used to hit; a string that fills every
+    slot still builds. The limit is lowered here to keep the strings short."""
     from g2rins.exception import TooManyStochasticObjects
 
+    monkeypatch.setattr("g2rins.generative_graph._STOCHASTIC_TREE_DEPTH", 3)
     block = "{[<] [<]CC[>];; [>]}|uniform(100, 200)|"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        g2rins.G2rins.make("CCO" + block * 10 + "CCN").get_graph_creator().get_generative_graph(include_bond_connectors=False)
+        generative_graph = g2rins.G2rins.make("CCO" + block * 3 + "CCN").get_graph_creator().get_generative_graph(include_bond_connectors=False)
         with pytest.raises(TooManyStochasticObjects):
-            g2rins.G2rins.make("CCO" + block * 11 + "CCN").get_graph_creator().get_generative_graph(include_bond_connectors=False)
+            g2rins.G2rins.make("CCO" + block * 4 + "CCN").get_graph_creator().get_generative_graph(include_bond_connectors=False)
+    for _node, data in generative_graph.nodes(data=True):
+        assert len(data["molecular_weight_distribution"]) == len(data["unit_molar_amounts"]) == len(data["stochastic_id_tree"]) == 3
+
+
+def test_more_than_ten_stochastic_objects_build_and_sample():
+    """Ten stochastic objects per string used to be the limit, for nesting
+    levels as much as for the object count. Twelve nested objects must list
+    their eleven ancestors in order, and each of twelve objects written in
+    separate branches of one molecule must realize its own distribution."""
+    nested = "CC"
+    for level in range(11):
+        nested = "{[>] [<]" + nested + "[>];; [<]}|gauss(" + f"{100.0 * 2**level}, 1.0" + ")|"
+    nested = "{[] [<]" + nested + "[>]; C[>]; [<][H] []}|gauss(204800.0, 1.0)|"
+    side_by_side = "C" + "C({[>] [<]CCO[>]; ; [<][H] []}|gauss(300, 30)|)" * 12 + "C"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        nested_graph = g2rins.G2rins.make(nested).get_graph_creator().get_generative_graph(include_bond_connectors=False)
+        ensemble = g2rins.G2rins.make(side_by_side).get_graph_creator().get_ensemble_creator().create_ensemble(2, output_format="smiles", ensemble_info=True, seed=0)
+
+    innermost_tree = max((data["stochastic_id_tree"] for _node, data in nested_graph.nodes(data=True)), key=lambda tree: sum(level >= 0 for level in tree))
+    assert innermost_tree[:13] == [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, -2]
+
+    object_mol_weights = {stochastic_id: mol_weights for stochastic_id, mol_weights in ensemble.mol_weights.items() if stochastic_id >= 0}
+    assert sorted(object_mol_weights) == list(range(12))
+    for mol_weights in object_mol_weights.values():
+        assert len(mol_weights) == 2
+        assert all(100.0 < mol_weight < 500.0 for mol_weight in mol_weights)
+
+
+def test_sampling_does_not_deserialize_distributions(monkeypatch):
+    """The ensemble creator deserializes every stochastic object's distribution
+    once. Sampling used to deserialize them again for every chain and for every
+    terminator candidate of every termination-mass estimate, which made that
+    the dominant sampling cost."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble_creator = g2rins.G2rins.make("{[] [<]CCO[>]; CO[>]; [<][H] []}|gauss(600, 50)|").get_graph_creator().get_ensemble_creator()
+
+    def deserialized_again(_vector):
+        raise AssertionError("a distribution was deserialized while sampling")
+
+    monkeypatch.setattr(g2rins.StochasticDistribution, "from_serial_vector", deserialized_again)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        chains = ensemble_creator.create_ensemble(3, output_format="smiles", seed=0)
+    assert len(chains) == 3
+
+
+def test_checkpoint_shares_read_only_template_data():
+    """A checkpoint copies the growing molecule and its tracker, but neither
+    the distribution table nor the template's molar-amount vectors: sampling
+    only reads them, and copying them at every checkpoint made its cost grow
+    with the number of stochastic-object slots."""
+    import copy
+
+    from g2rins.ensemble_creator import _PartialAtomGraph, _StochasticObjectTracker
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble_creator = g2rins.G2rins.make("C{[>][<]CC(C)[>];;[<]}|poisson(900)|[H]").get_graph_creator().get_ensemble_creator()
+    generative_graph = ensemble_creator.generative_graph
+    rng = np.random.default_rng(0)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
+    source = ensemble_creator._starting_node_idx[0]
+    tree = generative_graph.nodes[source]["stochastic_id_tree"]
+    sto_atom_id, _parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])
+    partial = _PartialAtomGraph(generative_graph, ensemble_creator._static_graph, source, tracker, sto_atom_id, rng)
+
+    checkpoint = copy.deepcopy(partial)
+
+    assert checkpoint.atom_graph is not partial.atom_graph
+    assert checkpoint.stochastic_tracker is not tracker
+    assert checkpoint.stochastic_tracker._sto_atom_id_actual_molw is not tracker._sto_atom_id_actual_molw
+    assert checkpoint.stochastic_tracker._sto_gen_id_distribution is tracker._sto_gen_id_distribution
+    half_bonds = [half_bond for bucket in checkpoint._open_half_bond_map.values() for half_bond in bucket]
+    assert half_bonds
+    for half_bond in half_bonds:
+        assert half_bond.molar_amounts is generative_graph.nodes[half_bond.node_idx]["unit_molar_amounts"]
+        for mode, targets in half_bond._mode_target_map.items():
+            for target, molar_amounts in zip(targets, half_bond._mode_target_molar_amounts_map[mode], strict=True):
+                assert molar_amounts is generative_graph.nodes[target]["unit_molar_amounts"]
 
 
 def test_first_check_crossing_does_not_warn_undershoot():
@@ -1780,7 +1863,7 @@ def test_converted_sites_never_file_under_a_terminated_owner():
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     source = ensemble_creator._starting_node_idx[0]
     tree = generative_graph.nodes[source]["stochastic_id_tree"]
     sto_atom_id, _parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])
@@ -1829,7 +1912,7 @@ def test_transition_from_a_finished_level_without_a_live_instance_raises():
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     # A unit of the first nested object; its exit site carries the join to
     # the second object. The parser stamps that join with the shared parent
     # and marks it a forced exit, which is never drawn; recreate the hand-off
@@ -1869,7 +1952,7 @@ def test_site_draw_frequencies_follow_bond_descriptor_weights():
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     source = ensemble_creator._starting_node_idx[0]
     tree = generative_graph.nodes[source]["stochastic_id_tree"]
     sto_atom_id, _parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])
@@ -1913,7 +1996,7 @@ def test_promoted_site_keeps_its_descriptor_weight_and_owner_tag():
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     source = ensemble_creator._starting_node_idx[0]
     tree = generative_graph.nodes[source]["stochastic_id_tree"]
     owner_id, _parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])
@@ -1985,7 +2068,7 @@ def test_transition_bond_selection_is_level_aware():
         ensemble_creator = g2rins.G2rins.make("C{[>][<]CC(C)[>];;[<]}|poisson(900)|[H]").get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     source = ensemble_creator._starting_node_idx[0]
     tree = generative_graph.nodes[source]["stochastic_id_tree"]
     sto_atom_id, _parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])
@@ -2296,8 +2379,9 @@ def test_create_ensemble_json_file_mol_graph_chains(tmp_path):
     assert data["format"]["chain_format"] == "mol_graph"
     stored_chains = data["ensemble"]["chains"]
     assert len(stored_chains) == 2
-    node_keys = ["id", "atomic_num", "is_connector_placeholder", "aromatic", "charge", "num_explicit_h", "origin_idx"]
-    edge_keys = ["source", "target", "bond_type", "aromatic"]
+    # The file also writes the two halves of an atom's name.
+    node_keys = ["id", "atomic_num", "is_connector_placeholder", "aromatic", "charge", "num_explicit_h", "chiral", "isotope", "origin_idx", "unit_index", "unit_atom", "chiral_neighbors"]
+    edge_keys = ["source", "target", "bond_type", "aromatic", "cis_trans_mark", "cis_trans_from"]
     for chain_data, chain_graph in zip(stored_chains, chains, strict=True):
         # The file carries the atom and bond attributes plus the template
         # provenance, in a fixed key order, and no sampler bookkeeping.
@@ -2307,12 +2391,45 @@ def test_create_ensemble_json_file_mol_graph_chains(tmp_path):
         assert set(restored.nodes) == set(chain_graph.nodes)
         assert {frozenset(edge) for edge in restored.edges} == {frozenset(edge) for edge in chain_graph.edges}
         for node, attributes in restored.nodes(data=True):
-            assert attributes == {key: chain_graph.nodes[node][key] for key in node_keys[1:]}
+            # The two stereo references are written for every atom and bond, null where there is none.
+            assert attributes == {key: chain_graph.nodes[node].get(key) for key in node_keys[1:]}
         for u, v, attributes in restored.edges(data=True):
-            assert attributes == {key: chain_graph.edges[u, v][key] for key in edge_keys[2:]}
+            assert attributes == {key: chain_graph.edges[u, v].get(key) for key in edge_keys[2:]}
     for chain_sequences in data["ensemble"]["sequences"]:
         for sequence in chain_sequences:
             assert sequence and all(isinstance(unit, str) for unit in sequence)
+
+
+def test_json_file_records_the_distributions_the_chains_were_drawn_from(tmp_path):
+    """The ensemble creator reads the distributions when it is built. The graph it saves must carry
+    those same distributions, also when the caller's graph is edited in place afterwards."""
+    import json
+
+    smi = "{[] [<]CCO[>]; CO[>]; [<][H] []}|gauss(600, 50)|"
+    generative_graph = g2rins.G2rins.make(smi).get_graph_creator().get_generative_graph()
+    ensemble_creator = g2rins.EnsembleCreator(generative_graph)
+    vector = generative_graph.nodes[next(iter(generative_graph.nodes))]["molecular_weight_distribution"][0]
+    vector[vector.index(600.0)] = 3000.0
+
+    path = tmp_path / "ensemble.json"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble_creator.create_ensemble(8, output_format="smiles", seed=3, json_file=str(path))
+    data = json.loads(path.read_text())
+
+    assert data["ensemble"]["distributions"] == {"0": "|gauss(600.0, 50.0)|"}
+    for node_dict in data["graph"]["nodes"]:
+        saved = g2rins.StochasticDistribution.from_serial_vector(list(node_dict["molecular_weight_distribution"][0]))
+        assert saved.generate_string(True) == "|gauss(600.0, 50.0)|"
+
+
+def test_missing_distribution_attribute_is_named():
+    smi = "{[] [<]CCO[>]; CO[>]; [<][H] []}|gauss(600, 50)|"
+    generative_graph = g2rins.G2rins.make(smi).get_graph_creator().get_generative_graph()
+    for _node, data in generative_graph.nodes(data=True):
+        del data["molecular_weight_distribution"]
+    with pytest.raises(KeyError, match="molecular_weight_distribution"):
+        g2rins.EnsembleCreator(generative_graph)
 
 
 def test_generative_graph_and_ensemble_share_node_ids():
@@ -2441,7 +2558,7 @@ def test_forced_exit_is_never_drawn_and_fires_at_finalization():
         ensemble_creator = g2rins.G2rins.make(text).get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     source = next(node for node, data in generative_graph.nodes(data=True) if data["atomic_num"] == 7)
     tree = generative_graph.nodes[source]["stochastic_id_tree"]
     sto_atom_id, parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])

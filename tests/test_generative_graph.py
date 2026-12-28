@@ -398,7 +398,7 @@ def test_transition_role_is_consistent_on_every_edge_of_the_corpus(graph_validat
                 assert data["stochastic_id"] in source_tree[1:] and data["stochastic_id"] in target_tree
             if role == 1:
                 assert data["stochastic_id"] >= 0
-    assert counts == {0: 1251, 1: 20, 2: 2, 3: 2, 4: 98}
+    assert counts == {0: 1239, 1: 20, 2: 2, 3: 2, 4: 96}
 
 
 @pytest.mark.parametrize(
@@ -486,3 +486,24 @@ def test_transition_role_survives_the_json_round_trip():
     # The reloaded graph fires the same forced exits: identical chains, a tail on every one.
     assert restored_chains == original
     assert all("Br" in chain for chain in restored_chains)
+
+
+def test_bond_connector_paths_are_enumerated_among_bond_connectors(monkeypatch):
+    """Skipping over bond connectors only needs the paths whose intermediate nodes are all
+    bond connectors. Every simple path of the atom graph used to be enumerated and the rest
+    discarded, which doubled the construction time with each further sequential stochastic object."""
+    block = "{[<] [<]CC[>];; [>]}|uniform(100, 200)|"
+    graph_creator = g2rins.G2rins.make("CCO" + block * 3 + "CCN").get_graph_creator()
+    enumerate_paths = nx.all_simple_edge_paths
+    paths = []
+
+    def recorded_paths(graph, source, target):
+        for path in enumerate_paths(graph, source, target):
+            paths.append(path)
+            yield path
+
+    monkeypatch.setattr(nx, "all_simple_edge_paths", recorded_paths)
+    graph_creator.get_generative_graph(include_bond_connectors=False)
+
+    assert paths
+    assert all({edge[1] for edge in path[:-1]} <= graph_creator._bc_idx_set for path in paths)

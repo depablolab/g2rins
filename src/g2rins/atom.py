@@ -17,6 +17,7 @@ import networkx as nx
 from .chem_resource import chirality_codes
 from .core import G2rinsBase, GenerationBase
 from .exception import (
+    InconsistentChiralityClass,
     InvalidChiralityOrder,
     MissingAtomSymbol,
     ParsingError,
@@ -128,6 +129,10 @@ class BracketAtom(Atom):
     def chiral(self) -> Optional["Chiral"]:
         """Returns the chirality of the atom, if specified."""
         return self._chiral
+
+    @property
+    def generable(self) -> bool:
+        return self.chiral is None or self.chiral.generable
 
     @property
     def h_count(self) -> Optional["HCount"]:
@@ -299,7 +304,6 @@ class Chiral(G2rinsBase):
 
         self._symbol = "".join(str(child) for child in self._children)
         if self._symbol in ("@", "@@"):
-            # A bare mark takes its class from the written degree of the atom.
             self._klass, self._order = None, len(self._symbol)
         else:
             self._klass, self._order = self._symbol[1:3], int(self._symbol[3:])
@@ -316,10 +320,16 @@ class Chiral(G2rinsBase):
         """Chiral order within the class (1 for '@', 2 for '@@')."""
         return self._order
 
+    def code(self, degree: int, atom_text: str = "", unit_text: str = "") -> int:
+        """Tetrahedral configuration of an atom in the polymer graph."""
+        if not self.generable or degree not in (3, 4):
+            raise InconsistentChiralityClass(self._symbol, atom_text, degree, unit_text)
+        return self._order
+
     @property
     def generable(self) -> bool:
         """Returns whether the chirality specification can be generated."""
-        return True
+        return self._klass in (None, "TH")
 
     def generate_string(self, extension: bool) -> str:
         """
