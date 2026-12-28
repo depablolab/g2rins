@@ -500,6 +500,67 @@ class UndershootSnapshotMissed(G2RINSWarning):
         return f"{self._MESSAGE} Token: {self.token}"
 
 
+class CountLawUnresolved(G2RINSWarning):
+    """A count law (poisson, flory_schulz) could not be converted to molecular
+    weights because no repeat unit of its stochastic object can ever be placed;
+    its counts are read in g/mol and the sampler reports the dead decision itself."""
+
+    _MESSAGE = "No repeat unit of this stochastic object can be placed, so the mean repeat-unit mass " "behind its count law is undefined and the drawn counts are read in g/mol."
+
+    def __init__(self, token=None):
+        self.token = token
+        super().__init__(token)
+        Warning.__init__(self, self._MESSAGE)
+
+    def __str__(self):
+        if self.token is None:
+            return self._MESSAGE
+        return f"{self._MESSAGE} Token: {self.token}"
+
+
+class CountLawBelowEndGroups(G2RINSWarning):
+    """A count law (poisson) asks for no more mass than the end groups of its
+    stochastic object carry; it is read with zero repeat units and the sampler
+    builds the shortest chains it can."""
+
+    def __init__(self, end_group_mass, token=None):
+        self.token = token
+        self.end_group_mass = end_group_mass
+        super().__init__(token)
+        Warning.__init__(self, end_group_mass, token)
+
+    def __str__(self):
+        message = (
+            f"This count law asks for no more mass than the end groups of its stochastic object carry ({self.end_group_mass:.1f} g/mol), "
+            "so it is read with zero repeat units and the sampler builds the shortest chains it can."
+        )
+        if self.token is None:
+            return message
+        return f"{message} Token: {self.token}"
+
+
+class CountLawFitNotConverged(G2RINSWarning):
+    """The end-group mass estimated for a stochastic object of a string with a
+    count law (poisson, flory_schulz) did not settle; the last estimate is used,
+    so the masses bound to the count laws that depend on it are approximate."""
+
+    def __init__(self, end_group_mass, next_end_group_mass, token=None):
+        self.token = token
+        self.end_group_mass = end_group_mass
+        self.next_end_group_mass = next_end_group_mass
+        super().__init__(token)
+        Warning.__init__(self, end_group_mass, next_end_group_mass, token)
+
+    def __str__(self):
+        message = (
+            f"The end-group mass of this stochastic object did not converge (last estimates {self.end_group_mass:.3f} and "
+            f"{self.next_end_group_mass:.3f} g/mol); {self.end_group_mass:.3f} g/mol is used and the bound count-law masses are approximate."
+        )
+        if self.token is None:
+            return message
+        return f"{message} Token: {self.token}"
+
+
 class ForcedOvershootNoBoundary(G2RINSWarning):
     """A final explicit undershoot remained impossible because no valid
     owner-level boundary existed below the target.
@@ -614,6 +675,32 @@ class DiscardedSamplingPaths(G2RINSWarning):
             f"Discarded {self.discarded_count} chain-local sampling path(s) "
             f"while generating the ensemble ({reason_text}). The returned "
             "ensemble is conditioned on avoiding these unsuccessful paths."
+        )
+
+
+class TruncatedNestedDistribution(G2RINSWarning):
+    """The distribution of a nested stochastic object overlaps that of its parent.
+
+    ``inner`` and ``outer`` are the two distributions as written, ``inner_id``
+    and ``outer_id`` the stochastic object ids that key
+    ``EnsembleCreator.get_distributions()`` and the ensemble output, and
+    ``overlapped_mass`` the share of independent draws from the two declared
+    distributions in which the nested draw exceeds the parent's.
+    """
+
+    def __init__(self, inner, outer, overlapped_mass, inner_id, outer_id):
+        self.inner = inner
+        self.outer = outer
+        self.overlapped_mass = overlapped_mass
+        self.inner_id = inner_id
+        self.outer_id = outer_id
+        Warning.__init__(self, inner, outer, overlapped_mass, inner_id, outer_id)
+
+    def __str__(self):
+        return (
+            f"Stochastic object {self.inner_id} with the distribution {self.inner} is nested in stochastic object {self.outer_id} with the distribution {self.outer}. "
+            f"In independent draws from the declared distributions, the nested target exceeds the parent target about {self.overlapped_mass:.0%} of the time. "
+            "Applying the parent limit can truncate the nested distribution or leave no valid nested target."
         )
 
 
