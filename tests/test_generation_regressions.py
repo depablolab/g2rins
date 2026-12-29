@@ -11,6 +11,7 @@ molecular weight stays inside a generous band around the target — catching
 both runaway/over-counted growth and collapsed/truncated chains.
 """
 
+import re
 import warnings
 
 import numpy as np
@@ -21,6 +22,9 @@ from rdkit.Chem import Descriptors
 import g2rins
 import g2rins.util
 from g2rins.exception import (
+    AllZeroSamplingWeights,
+    CountLawBelowEndGroups,
+    CountLawFitNotConverged,
     DiscardedSamplingPaths,
     PossibleNonRepresentativePolymerChain,
 )
@@ -67,10 +71,12 @@ REGRESSION_CASES = [
     ),
     pytest.param(
         # Grandparent MW accounting: single-level parent_map entries starved
-        # ancestor tallies, producing molecules at ~3x the outer target.
+        # ancestor tallies, producing molecules at ~3x the outer target. The
+        # outer poisson draws a small repeat-unit count, so single chains
+        # scatter widely around 800.
         "{[] [<]CC({[<] [<]NN({[<] [<]C(C)O[>];; [>]}|poisson(80)|[H])[>];; [>]}|poisson(200)|[H])CC[>]; [<][H]; []}|poisson(800)|",
         800.0,
-        (0.4, 2.0),
+        (0.3, 2.0),
         id="three-level-nested-mw",
     ),
     pytest.param(
@@ -205,12 +211,13 @@ def test_unit_id_deterministic():
 def test_undershoot_snapshot_contract():
     """termination_flag=1 chains are guaranteed undershoot exactly when no
     UndershootSnapshotMissed warning fires; for a plain linear chain the
-    adaptive lookahead must never miss."""
+    adaptive lookahead must never miss. The law is a mass law: an object
+    that stops on a count takes no snapshot."""
     from g2rins.exception import UndershootSnapshotMissed
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        ensemble_creator = g2rins.G2rins.make("C{[>][<]CC(C)[>];;[<]}|poisson(900)|[H]").get_graph_creator().get_ensemble_creator()
+        ensemble_creator = g2rins.G2rins.make(_mass_law("C{[>][<]CC(C)[>];;[<]}|poisson(900)|[H]")).get_graph_creator().get_ensemble_creator()
     for seed in SEEDS:
         _reset_rngs(seed)
         with warnings.catch_warnings(record=True) as caught_warnings:
@@ -230,12 +237,17 @@ def test_undershoot_snapshot_contract():
 # that made every Schulz-Zimm polymer too narrow).
 # ---------------------------------------------------------------------------
 
+# Count laws (poisson, flory_schulz) draw repeat-unit counts; they are bound to
+# this repeat-unit mass here so their draws read as masses.
+COUNT_LAW_REPEAT_UNIT_MASS = 44.053
+
 # (id, distribution string, target Mn, target dispersity, Mn rel-tol, D abs-tol)
 DISTRIBUTION_MOMENT_CASES = [
     pytest.param("log_normal(1400.0, 1.15)", 1400.0, 1.15, 0.04, 0.04, id="log_normal"),
     pytest.param("schulz_zimm(1800.0, 1200.0)", 1200.0, 1.50, 0.05, 0.04, id="schulz_zimm-D1.5"),
     pytest.param("schulz_zimm(2400.0, 1200.0)", 1200.0, 2.00, 0.05, 0.05, id="schulz_zimm-D2.0"),
-    pytest.param("poisson(2000.0)", 2000.0, 1.00, 0.02, 0.02, id="poisson"),
+    pytest.param("poisson(2000.0)", 2000.0, 1.0 + COUNT_LAW_REPEAT_UNIT_MASS / 2000.0, 0.02, 0.005, id="poisson"),
+    pytest.param("flory_schulz(0.05)", COUNT_LAW_REPEAT_UNIT_MASS / 0.05, 2.0 - 0.05, 0.03, 0.04, id="flory_schulz"),
 ]
 
 
@@ -245,8 +257,13 @@ def test_distribution_moments(dist_string, target_mn, target_d, mn_rtol, d_atol)
     dispersity named in the string. This guards the distribution math directly
     (independent of any topology) — notably the Schulz-Zimm shape parameter,
     which if wrong keeps Mn correct but collapses the dispersity toward
-    (z+2)/(z+1) instead of the requested (z+1)/z."""
+    (z+2)/(z+1) instead of the requested (z+1)/z, and the count laws, whose
+    counts must give poisson the dispersity 1 + M_unit (Mn - M_end)/Mn^2, here
+    1 + M_unit/Mn because no end-group mass is bound, and flory_schulz the
+    number-fraction dispersity 2 - a."""
     distribution = g2rins.StochasticDistribution.make(dist_string)
+    if isinstance(distribution, g2rins.CountLaw):
+        distribution.bind_repeat_unit_mass(COUNT_LAW_REPEAT_UNIT_MASS)
     samples = np.array([distribution.draw_mw(np.random.default_rng(i)) for i in range(20000)])
     mn = samples.mean()
     mw = (samples * samples).sum() / samples.sum()
@@ -1514,19 +1531,102 @@ def test_directional_dead_end_warns_at_parse():
     assert not any(issubclass(w.category, StochasticMissingPath) for w in caught_warnings)
 
 
-def test_too_many_stochastic_objects_raises():
-    """Stochastic-object ids index fixed-size per-node vectors, so an 11th
-    sequential stochastic object cannot be represented: it must raise
-    TooManyStochasticObjects at graph construction instead of the bare
-    IndexError it used to hit; ten still build."""
+def test_too_many_stochastic_objects_raises(monkeypatch):
+    """Stochastic-object ids index fixed-size per-node vectors, so a string
+    with more stochastic objects than the vectors have slots cannot be
+    represented: it must raise TooManyStochasticObjects at graph construction
+    instead of the bare IndexError it used to hit; a string that fills every
+    slot still builds. The limit is lowered here to keep the strings short."""
     from g2rins.exception import TooManyStochasticObjects
 
+    monkeypatch.setattr("g2rins.generative_graph._STOCHASTIC_TREE_DEPTH", 3)
     block = "{[<] [<]CC[>];; [>]}|uniform(100, 200)|"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        g2rins.G2rins.make("CCO" + block * 10 + "CCN").get_graph_creator().get_generative_graph(include_bond_connectors=False)
+        generative_graph = g2rins.G2rins.make("CCO" + block * 3 + "CCN").get_graph_creator().get_generative_graph(include_bond_connectors=False)
         with pytest.raises(TooManyStochasticObjects):
-            g2rins.G2rins.make("CCO" + block * 11 + "CCN").get_graph_creator().get_generative_graph(include_bond_connectors=False)
+            g2rins.G2rins.make("CCO" + block * 4 + "CCN").get_graph_creator().get_generative_graph(include_bond_connectors=False)
+    for _node, data in generative_graph.nodes(data=True):
+        assert len(data["molecular_weight_distribution"]) == len(data["unit_molar_amounts"]) == len(data["stochastic_id_tree"]) == 3
+
+
+def test_more_than_ten_stochastic_objects_build_and_sample():
+    """Ten stochastic objects per string used to be the limit, for nesting
+    levels as much as for the object count. Twelve nested objects must list
+    their eleven ancestors in order, and each of twelve objects written in
+    separate branches of one molecule must realize its own distribution."""
+    nested = "CC"
+    for level in range(11):
+        nested = "{[>] [<]" + nested + "[>];; [<]}|gauss(" + f"{100.0 * 2**level}, 1.0" + ")|"
+    nested = "{[] [<]" + nested + "[>]; C[>]; [<][H] []}|gauss(204800.0, 1.0)|"
+    side_by_side = "C" + "C({[>] [<]CCO[>]; ; [<][H] []}|gauss(300, 30)|)" * 12 + "C"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        nested_graph = g2rins.G2rins.make(nested).get_graph_creator().get_generative_graph(include_bond_connectors=False)
+        ensemble = g2rins.G2rins.make(side_by_side).get_graph_creator().get_ensemble_creator().create_ensemble(2, output_format="smiles", ensemble_info=True, seed=0)
+
+    innermost_tree = max((data["stochastic_id_tree"] for _node, data in nested_graph.nodes(data=True)), key=lambda tree: sum(level >= 0 for level in tree))
+    assert innermost_tree[:13] == [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, -2]
+
+    object_mol_weights = {stochastic_id: mol_weights for stochastic_id, mol_weights in ensemble.mol_weights.items() if stochastic_id >= 0}
+    assert sorted(object_mol_weights) == list(range(12))
+    for mol_weights in object_mol_weights.values():
+        assert len(mol_weights) == 2
+        assert all(100.0 < mol_weight < 500.0 for mol_weight in mol_weights)
+
+
+def test_sampling_does_not_deserialize_distributions(monkeypatch):
+    """The ensemble creator deserializes every stochastic object's distribution
+    once. Sampling used to deserialize them again for every chain and for every
+    terminator candidate of every termination-mass estimate, which made that
+    the dominant sampling cost."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble_creator = g2rins.G2rins.make("{[] [<]CCO[>]; CO[>]; [<][H] []}|gauss(600, 50)|").get_graph_creator().get_ensemble_creator()
+
+    def deserialized_again(_vector):
+        raise AssertionError("a distribution was deserialized while sampling")
+
+    monkeypatch.setattr(g2rins.StochasticDistribution, "from_serial_vector", deserialized_again)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        chains = ensemble_creator.create_ensemble(3, output_format="smiles", seed=0)
+    assert len(chains) == 3
+
+
+def test_checkpoint_shares_read_only_template_data():
+    """A checkpoint copies the growing molecule and its tracker, but neither
+    the distribution table nor the template's molar-amount vectors: sampling
+    only reads them, and copying them at every checkpoint made its cost grow
+    with the number of stochastic-object slots."""
+    import copy
+
+    from g2rins.ensemble_creator import _PartialAtomGraph, _StochasticObjectTracker
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble_creator = g2rins.G2rins.make("C{[>][<]CC(C)[>];;[<]}|poisson(900)|[H]").get_graph_creator().get_ensemble_creator()
+    generative_graph = ensemble_creator.generative_graph
+    rng = np.random.default_rng(0)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
+    source = ensemble_creator._starting_node_idx[0]
+    tree = generative_graph.nodes[source]["stochastic_id_tree"]
+    sto_atom_id, _parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])
+    partial = _PartialAtomGraph(generative_graph, ensemble_creator._static_graph, source, tracker, sto_atom_id, rng)
+
+    checkpoint = copy.deepcopy(partial)
+
+    assert checkpoint.atom_graph is not partial.atom_graph
+    assert checkpoint.stochastic_tracker is not tracker
+    assert checkpoint.stochastic_tracker._sto_atom_id_actual_molw is not tracker._sto_atom_id_actual_molw
+    assert checkpoint.stochastic_tracker._sto_gen_id_distribution is tracker._sto_gen_id_distribution
+    half_bonds = [half_bond for bucket in checkpoint._open_half_bond_map.values() for half_bond in bucket]
+    assert half_bonds
+    for half_bond in half_bonds:
+        assert half_bond.molar_amounts is generative_graph.nodes[half_bond.node_idx]["unit_molar_amounts"]
+        for mode, targets in half_bond._mode_target_map.items():
+            for target, molar_amounts in zip(targets, half_bond._mode_target_molar_amounts_map[mode], strict=True):
+                assert molar_amounts is generative_graph.nodes[target]["unit_molar_amounts"]
 
 
 def test_first_check_crossing_does_not_warn_undershoot():
@@ -1667,6 +1767,17 @@ def test_phosphonium_tracked_mw_matches_rdkit():
     assert abs(rdkit_mw - tracked_mw) < 1.0, f"tracked {tracked_mw:.1f} vs RDKit {rdkit_mw:.1f}"
 
 
+def _mass_law(text):
+    """The text with every poisson(Mn) as the mass law gauss(Mn, sqrt(Mn)): the same mean, and the spread
+    poisson(Mn) had when it was a draw in g/mol. An object with a mass law stops on its mass and may
+    round down to the unit before, one with a count law stops on the count it drew."""
+    return re.sub(r"poisson\((\d+)(\.0)?\)", lambda law: f"gauss({law[1]}{law[2] or ''}, {round(float(law[1]) ** 0.5)}{law[2] or ''})", text)
+
+
+# The forced-exit tests hold for an owner that stops on its count and for one that stops on its mass.
+_BOTH_STOPS = pytest.mark.parametrize("law", [pytest.param(str, id="count-stop"), pytest.param(_mass_law, id="mass-stop")])
+
+
 def test_nested_side_chain_so_gets_one_instance_per_junction():
     """A nested stochastic object with its own MW distribution used as a
     repeat unit (graft side chains entered through backbone ports) grows one
@@ -1676,8 +1787,9 @@ def test_nested_side_chain_so_gets_one_instance_per_junction():
     poisson(200) draw, side chains never propagated past the junction unit,
     the unfired ports were destroyed with the instance's terminate-time wipe,
     and the outer target became unreachable — every chain was discarded as
-    non-representative."""
-    smi = "{[] [<1]{[>1] [<1]CCCO[>2], [<2]CCO[>2]; ; [<2]}|poisson(200)|[>2]; " "{[] [<][Si](C)([>1])O[>]; O[>]; [<][H] [<1]}|poisson(1000)|[>1]; " "[<2][H] []}|poisson(2000)|"
+    non-representative. The laws are mass laws: a count law may draw a side
+    chain of one unit, which is the bare junction."""
+    smi = _mass_law("{[] [<1]{[>1] [<1]CCCO[>2], [<2]CCO[>2]; ; [<2]}|poisson(200)|[>2]; {[] [<][Si](C)([>1])O[>]; O[>]; [<][H] [<1]}|poisson(1000)|[>1]; [<2][H] []}|poisson(2000)|")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
@@ -1690,7 +1802,7 @@ def test_nested_side_chain_so_gets_one_instance_per_junction():
         assert not bad, f"seed {seed}: graft chain flagged non-representative: {bad}"
         mol = g2rins.mol_graph_to_rdkit_mol(mol_graph)
         Chem.SanitizeMol(mol)
-        side_id = next(i for i, d in dist.items() if d == "|poisson(200.0)|")
+        side_id = next(i for i, d in dist.items() if d == _mass_law("|poisson(200.0)|"))
         side_masses = tracked[side_id]
         assert len(side_masses) >= 2, f"seed {seed}: grafts pooled into {len(side_masses)} side-chain instance(s): {side_masses}"
         # The crossing rounding is all-or-nothing: a kept side chain always
@@ -1780,7 +1892,7 @@ def test_converted_sites_never_file_under_a_terminated_owner():
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     source = ensemble_creator._starting_node_idx[0]
     tree = generative_graph.nodes[source]["stochastic_id_tree"]
     sto_atom_id, _parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])
@@ -1829,7 +1941,7 @@ def test_transition_from_a_finished_level_without_a_live_instance_raises():
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     # A unit of the first nested object; its exit site carries the join to
     # the second object. The parser stamps that join with the shared parent
     # and marks it a forced exit, which is never drawn; recreate the hand-off
@@ -1869,7 +1981,7 @@ def test_site_draw_frequencies_follow_bond_descriptor_weights():
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     source = ensemble_creator._starting_node_idx[0]
     tree = generative_graph.nodes[source]["stochastic_id_tree"]
     sto_atom_id, _parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])
@@ -1913,7 +2025,7 @@ def test_promoted_site_keeps_its_descriptor_weight_and_owner_tag():
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     source = ensemble_creator._starting_node_idx[0]
     tree = generative_graph.nodes[source]["stochastic_id_tree"]
     owner_id, _parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])
@@ -1949,8 +2061,8 @@ def test_migrated_heavy_caps_are_priced_into_the_crossing():
     heavy caps attached after the parking decision arrived unpriced: with Br
     in place of [H] on this string the realized outer mass overshot its
     target by ~20% systematically (with ~1 Da hydrogen caps the same bias is
-    invisible)."""
-    smi = "{[] [<1]{[>1] [<1]CCCO[>2], [<2]CCO[>2]; ; [<2]}|poisson(200)|[>2]; " "{[] [<][Si](C)([>1])O[>]; O[>]; [<][H] [<1]}|poisson(1000)|[>1]; " "[<2]Br []}|poisson(2000)|"
+    invisible). Only an object with a mass law stops on that estimate."""
+    smi = _mass_law("{[] [<1]{[>1] [<1]CCCO[>2], [<2]CCO[>2]; ; [<2]}|poisson(200)|[>2]; {[] [<][Si](C)([>1])O[>]; O[>]; [<][H] [<1]}|poisson(1000)|[>1]; [<2]Br []}|poisson(2000)|")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
@@ -1961,7 +2073,7 @@ def test_migrated_heavy_caps_are_priced_into_the_crossing():
             warnings.simplefilter("ignore")
             mol_graph, _units, _bonds, _seq, tracked, dist = ensemble_creator.sample_mol_graph(molecule_info=True)
         assert any(data.get("atomic_num") == 35 for _node, data in mol_graph.nodes(data=True)), f"seed {seed}: no Br cap delivered"
-        outer_id = next(i for i, d in dist.items() if d == "|poisson(2000.0)|")
+        outer_id = next(i for i, d in dist.items() if d == _mass_law("|poisson(2000.0)|"))
         masses.append(sum(tracked[outer_id]))
     mean_mass = sum(masses) / len(masses)
     assert mean_mass < 2000.0 * 1.12, f"unpriced caps: mean outer mass {mean_mass:.0f} systematically overshoots the 2000 Da target"
@@ -1985,7 +2097,7 @@ def test_transition_bond_selection_is_level_aware():
         ensemble_creator = g2rins.G2rins.make("C{[>][<]CC(C)[>];;[<]}|poisson(900)|[H]").get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     source = ensemble_creator._starting_node_idx[0]
     tree = generative_graph.nodes[source]["stochastic_id_tree"]
     sto_atom_id, _parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])
@@ -2077,7 +2189,10 @@ def test_triple_nested_repeat_unit_does_not_starve():
     on the outer target, and carry the outer declared Cl cap exactly once —
     even when the capped junction lives in a terminated grandchild's bucket
     rather than the finished child's own bucket."""
-    n_samples = 12
+    # Every level holds the repeat units drawn for it, and those units weigh 32 to several
+    # hundred g/mol, so single chains scatter widely (dispersity 1.3): 100 chains put the
+    # mean within 60 g/mol of the target.
+    n_samples = 100
     _reset_rngs(0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -2095,7 +2210,7 @@ def test_triple_nested_repeat_unit_does_not_starve():
     rdkit_molecules = [g2rins.mol_graph_to_rdkit_mol(graph) for graph in molecules]
     weights = np.array([Descriptors.MolWt(m) for m in rdkit_molecules])
     mn = weights.mean()
-    assert 850 <= mn <= 1150, f"Mn {mn:.0f} off the 1000 outer target"
+    assert 800 <= mn <= 1200, f"Mn {mn:.0f} off the 1000 outer target"
     for i, mol in enumerate(rdkit_molecules):
         chlorine_count = sum(1 for atom in mol.GetAtoms() if atom.GetSymbol() == "Cl")
         assert chlorine_count == 1, f"chain {i}: expected exactly 1 outer Cl cap, found {chlorine_count}"
@@ -2131,10 +2246,9 @@ def test_multifunctional_initiator_grown_arms_get_caps():
     terminal bond sits parked in a terminated nested instance's bucket at
     root termination, and even when it reaches the root through a
     transition-conversion hand-off — that path used to rebuild the converted
-    copy without its termination modes, shedding the cap permanently (seed 14
-    was the last such loss; seeds 0 to 15 cover it). Chains whose initiator port never grew are
-    skipped: initiator ports carry no termination edges, which is the one
-    remaining gap."""
+    copy without its termination modes, shedding the cap permanently. Chains
+    whose initiator port never grew are skipped: initiator ports carry no
+    termination edges, which is the one remaining gap."""
     smi = "{[] [<]PP[>], [<]{[>] [<]{[>] [<]CC[>], [<]{[>] [<]NN[>];; [<]}|poisson(100)|[>];; [<]}|poisson(300)|[>], [<]OO[>]; ;[<]}|poisson(1000)|[>]; O([>])[>]; [<][H] []}|poisson(4000)|"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -2168,7 +2282,8 @@ def test_side_port_caps_via_terminal_bond_connector_lists():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
-    for seed in SEEDS:
+    with_side_ports = 0
+    for seed in range(8):
         _reset_rngs(seed)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -2176,10 +2291,14 @@ def test_side_port_caps_via_terminal_bond_connector_lists():
         mol = g2rins.mol_graph_to_rdkit_mol(mol_graph)
         Chem.SanitizeMol(mol)
         counts = {symbol: sum(1 for atom in mol.GetAtoms() if atom.GetSymbol() == symbol) for symbol in ("N", "F", "Cl", "Br")}
-        assert counts["N"] > 0 and counts["N"] % 2 == 0, f"seed {seed}: expected NN units, found {counts['N']} nitrogens"
+        # The outer count law draws a handful of repeat units, each a plain CC or the nested
+        # block: a short chain can hold no nested block and then has no side port to cap.
+        with_side_ports += counts["N"] > 0
+        assert counts["N"] % 2 == 0, f"seed {seed}: expected whole NN units, found {counts['N']} nitrogens"
         assert counts["F"] == counts["N"] // 2, f"seed {seed}: {counts['N'] // 2} NN side ports but {counts['F']} F cap(s)"
         assert counts["Cl"] == 1, f"seed {seed}: expected exactly 1 outer Cl cap, found {counts['Cl']}"
         assert counts["Br"] == 1, f"seed {seed}: expected exactly 1 outer Br cap, found {counts['Br']}"
+    assert with_side_ports >= 5, f"only {with_side_ports} of 8 chains held a nested block"
 
 
 def test_negative_target_draw_still_terminates():
@@ -2296,8 +2415,9 @@ def test_create_ensemble_json_file_mol_graph_chains(tmp_path):
     assert data["format"]["chain_format"] == "mol_graph"
     stored_chains = data["ensemble"]["chains"]
     assert len(stored_chains) == 2
-    node_keys = ["id", "atomic_num", "is_connector_placeholder", "aromatic", "charge", "num_explicit_h", "origin_idx"]
-    edge_keys = ["source", "target", "bond_type", "aromatic"]
+    # The file also writes the two halves of an atom's name.
+    node_keys = ["id", "atomic_num", "is_connector_placeholder", "aromatic", "charge", "num_explicit_h", "chiral", "isotope", "origin_idx", "unit_index", "unit_atom", "chiral_neighbors"]
+    edge_keys = ["source", "target", "bond_type", "aromatic", "cis_trans_mark", "cis_trans_from"]
     for chain_data, chain_graph in zip(stored_chains, chains, strict=True):
         # The file carries the atom and bond attributes plus the template
         # provenance, in a fixed key order, and no sampler bookkeeping.
@@ -2307,12 +2427,45 @@ def test_create_ensemble_json_file_mol_graph_chains(tmp_path):
         assert set(restored.nodes) == set(chain_graph.nodes)
         assert {frozenset(edge) for edge in restored.edges} == {frozenset(edge) for edge in chain_graph.edges}
         for node, attributes in restored.nodes(data=True):
-            assert attributes == {key: chain_graph.nodes[node][key] for key in node_keys[1:]}
+            # The two stereo references are written for every atom and bond, null where there is none.
+            assert attributes == {key: chain_graph.nodes[node].get(key) for key in node_keys[1:]}
         for u, v, attributes in restored.edges(data=True):
-            assert attributes == {key: chain_graph.edges[u, v][key] for key in edge_keys[2:]}
+            assert attributes == {key: chain_graph.edges[u, v].get(key) for key in edge_keys[2:]}
     for chain_sequences in data["ensemble"]["sequences"]:
         for sequence in chain_sequences:
             assert sequence and all(isinstance(unit, str) for unit in sequence)
+
+
+def test_json_file_records_the_distributions_the_chains_were_drawn_from(tmp_path):
+    """The ensemble creator reads the distributions when it is built. The graph it saves must carry
+    those same distributions, also when the caller's graph is edited in place afterwards."""
+    import json
+
+    smi = "{[] [<]CCO[>]; CO[>]; [<][H] []}|gauss(600, 50)|"
+    generative_graph = g2rins.G2rins.make(smi).get_graph_creator().get_generative_graph()
+    ensemble_creator = g2rins.EnsembleCreator(generative_graph)
+    vector = generative_graph.nodes[next(iter(generative_graph.nodes))]["molecular_weight_distribution"][0]
+    vector[vector.index(600.0)] = 3000.0
+
+    path = tmp_path / "ensemble.json"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble_creator.create_ensemble(8, output_format="smiles", seed=3, json_file=str(path))
+    data = json.loads(path.read_text())
+
+    assert data["ensemble"]["distributions"] == {"0": "|gauss(600.0, 50.0)|"}
+    for node_dict in data["graph"]["nodes"]:
+        saved = g2rins.StochasticDistribution.from_serial_vector(list(node_dict["molecular_weight_distribution"][0]))
+        assert saved.generate_string(True) == "|gauss(600.0, 50.0)|"
+
+
+def test_missing_distribution_attribute_is_named():
+    smi = "{[] [<]CCO[>]; CO[>]; [<][H] []}|gauss(600, 50)|"
+    generative_graph = g2rins.G2rins.make(smi).get_graph_creator().get_generative_graph()
+    for _node, data in generative_graph.nodes(data=True):
+        del data["molecular_weight_distribution"]
+    with pytest.raises(KeyError, match="molecular_weight_distribution"):
+        g2rins.EnsembleCreator(generative_graph)
 
 
 def test_generative_graph_and_ensemble_share_node_ids():
@@ -2352,27 +2505,29 @@ def _count_atoms(mol_graph, atomic_num):
     return sum(1 for _node, data in mol_graph.nodes(data=True) if data.get("atomic_num") == atomic_num)
 
 
+@_BOTH_STOPS
 @pytest.mark.parametrize(("text", "distribution", "tail_atomic_num"), _FORCED_EXIT_DELIVERY_CASES)
-def test_forced_exits_deliver_one_tail_per_realized_instance(text, distribution, tail_atomic_num):
+def test_forced_exits_deliver_one_tail_per_realized_instance(text, distribution, tail_atomic_num, law):
     """The literal fragment after a nested object (a terminator, or the atoms
     before a port) is delivered exactly once per realized instance, parked
     owners included: it fires at the instance's finalization, not by draw."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        ensemble_creator = g2rins.G2rins.make(text).get_graph_creator().get_ensemble_creator()
+        ensemble_creator = g2rins.G2rins.make(law(text)).get_graph_creator().get_ensemble_creator()
     for seed in range(12):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             mol_graph, _units, _bonds, _sequences, tracked, dist = ensemble_creator.sample_mol_graph(molecule_info=True, rng=np.random.default_rng(seed))
-        instances = sum(len(tracked[gen_id]) for gen_id, text_of in dist.items() if text_of == distribution)
+        instances = sum(len(tracked[gen_id]) for gen_id, text_of in dist.items() if text_of == law(distribution))
         assert instances > 0, f"seed {seed}: no nested instance realized"
         assert _count_atoms(mol_graph, tail_atomic_num) == instances, f"seed {seed}: {instances} instances but {_count_atoms(mol_graph, tail_atomic_num)} tail(s)"
 
 
 @pytest.mark.parametrize("termination_flag", [0, 1])
 def test_forced_exits_are_delivered_under_every_termination_flag(termination_flag):
-    """A forced exit fires at finalization whatever rounding the owner is told to adopt."""
-    text = "{[] [<]CC({[<] [<]NN[>];; [>]}|poisson(80)|Br)C[>]; C[>]; [<][H] []}|poisson(2000)|"
+    """A forced exit fires at finalization whatever rounding the owner is told to adopt.
+    Only an owner that stops on its mass rounds."""
+    text = _mass_law("{[] [<]CC({[<] [<]NN[>];; [>]}|poisson(80)|Br)C[>]; C[>]; [<][H] []}|poisson(2000)|")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         ensemble_creator = g2rins.G2rins.make(text).get_graph_creator().get_ensemble_creator()
@@ -2380,7 +2535,7 @@ def test_forced_exits_are_delivered_under_every_termination_flag(termination_fla
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             mol_graph, _units, _bonds, _sequences, tracked, dist = ensemble_creator.sample_mol_graph(molecule_info=True, rng=np.random.default_rng(seed), termination_flag=termination_flag)
-        instances = sum(len(tracked[gen_id]) for gen_id, text_of in dist.items() if text_of == "|poisson(80.0)|")
+        instances = sum(len(tracked[gen_id]) for gen_id, text_of in dist.items() if text_of == _mass_law("|poisson(80.0)|"))
         assert instances > 0 and _count_atoms(mol_graph, 35) == instances, f"seed {seed}: {instances} instances but {_count_atoms(mol_graph, 35)} tail(s)"
 
 
@@ -2441,7 +2596,7 @@ def test_forced_exit_is_never_drawn_and_fires_at_finalization():
         ensemble_creator = g2rins.G2rins.make(text).get_graph_creator().get_ensemble_creator()
     generative_graph = ensemble_creator.generative_graph
     rng = np.random.default_rng(0)
-    tracker = _StochasticObjectTracker(generative_graph, rng)
+    tracker = _StochasticObjectTracker(dict(enumerate(ensemble_creator._distributions)), rng)
     source = next(node for node, data in generative_graph.nodes(data=True) if data["atomic_num"] == 7)
     tree = generative_graph.nodes[source]["stochastic_id_tree"]
     sto_atom_id, parents = tracker.register_parent_atom_instances(tree[0], tree[1], tree[1:])
@@ -2490,8 +2645,9 @@ _FORCED_EXIT_MASS_CASES = [
 ]
 
 
+@_BOTH_STOPS
 @pytest.mark.parametrize(("text", "target"), _FORCED_EXIT_MASS_CASES)
-def test_forced_exit_mass_keeps_the_owner_on_target(text, target):
+def test_forced_exit_mass_keeps_the_owner_on_target(text, target, law):
     """An owner decides its termination only once its subtree is quiet, so
     whatever its unit delivers through forced exits (a tail, one port per
     inner unit, a joined block and its own tail) is realized before the
@@ -2502,12 +2658,14 @@ def test_forced_exit_mass_keeps_the_owner_on_target(text, target):
     joined copolymer block priced once per repeat unit). Chains whose deciding
     step is a large fraction of the target sit on a coarse mass lattice (about
     1600 or 2400 Da for the one-tail-per-inner-unit string), so the band is
-    the wider of 4 % and 3.5 standard errors of the sample mean."""
+    the wider of 4 % and 3.5 standard errors of the sample mean. An owner with
+    a count law keeps its mean mass through the bound repeat-unit mass, which
+    holds everything a unit delivers through forced exits."""
     from g2rins.exception import UndershootSnapshotMissed
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        ensemble_creator = g2rins.G2rins.make(text).get_graph_creator().get_ensemble_creator()
+        ensemble_creator = g2rins.G2rins.make(law(text)).get_graph_creator().get_ensemble_creator()
     masses = []
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -2520,14 +2678,15 @@ def test_forced_exit_mass_keeps_the_owner_on_target(text, target):
     assert abs(mean - target) < max(0.04 * target, 3.5 * standard_error), f"mean realized mass {mean:.1f} (standard error {standard_error:.1f}) for a {target:.0f} target"
 
 
-def test_owner_decides_only_once_its_subtree_is_quiet():
+@_BOTH_STOPS
+def test_owner_decides_only_once_its_subtree_is_quiet(law):
     """The root's termination decision is evaluated only while no nested
     instance is live: every nested instance that grew before a root crossing
     record was finalized before it. Deciding while a child is still growing
     would need an estimate of what the child owes the root."""
     from g2rins import ensemble_creator as ensemble_module
 
-    text = "{[] [<]CC({[<] [<]NN[>];; [>]}|poisson(400)|[H])C[>]; C[>]; [<][H] []}|poisson(2000)|"
+    text = law("{[] [<]CC({[<] [<]NN[>];; [>]}|poisson(400)|[H])C[>]; C[>]; [<][H] []}|poisson(2000)|")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         ensemble_creator = g2rins.G2rins.make(text).get_graph_creator().get_ensemble_creator()
@@ -3369,3 +3528,1522 @@ def test_ensemble_equality_never_raises_across_metadata_types():
         assert data(value) == data(value)
         assert (data(value) == data(copy.deepcopy(value))) is (name not in unequal_to_copy)
         assert (data(value) == data(other[name])) is (name in equal_to_other)
+
+
+# ---------------------------------------------------------------------------
+# Count laws: the masses the ensemble creator binds to poisson / flory_schulz.
+# ---------------------------------------------------------------------------
+
+# (id, G2RINS, {sto_gen_id: (repeat-unit mass, end-group mass)}, unit-mass tol, end-mass tol)
+COUNT_LAW_BINDING_CASES = [
+    pytest.param(
+        # Linear chain, CH3O initiator and H cap: unit 44.05, ends CH3O + H.
+        "{[] [<]CCO[>]; CO[>]; [<][H] []}|poisson(2000.0)|",
+        {0: (44.053, 32.042)},
+        0.05,
+        0.05,
+        id="linear",
+    ),
+    pytest.param(
+        # Styrene-d8 from sec-butyllithium: the unit C8D8 weighs 112.20 with the isotopes as written, not 104.15.
+        "{[] [<]C([2H])([2H])C([2H])(c1c([2H])c([2H])c([2H])c([2H])c1[2H])[>]; CCC(C)[>]; [<][H] []}|poisson(5000)|",
+        {0: (112.201, 58.124)},
+        0.05,
+        0.05,
+        id="styrene-d8",
+    ),
+    pytest.param(
+        # Alternative initiators: a chain starts at one of them, with the
+        # sampler's start weights (here the molar amounts), so the end mass is
+        # their mean mass (0.8 CH3O + 0.2 C2H5O) plus the caps of one initiator.
+        "{[] [<]CCO[>]; CO[>]|0.8|, CCO[>]|0.2|; [<]Br []}|poisson(2000.0)|",
+        {0: (44.053, 113.74)},
+        0.05,
+        0.1,
+        id="alternative-initiators",
+    ),
+    pytest.param(
+        # The sampler draws its start among the initiating ports, so a
+        # three-port initiator next to a one-port one starts 3/4 of the chains:
+        # end = 1/4 (CH3O + Br) + 3/4 (C3H5O3 + 3 Br).
+        "{[] [<]CCO[>]; CO[>], C(O[>])(CO[>])(CO[>]); [<]Br []}|poisson(2000.0)|",
+        {0: (44.053, 274.32)},
+        0.05,
+        0.1,
+        id="alternative-initiators-ports",
+    ),
+    pytest.param(
+        # Weighted connectors and an ionic unit: the expected composition
+        # (0.9/0.1) weights the unit mass; the three-port initiator exposes
+        # three ports that end in H caps.
+        "{[] [<]CC[N+][>]|0.9|.[Cl-], [<]C(=O)CCCCCC(O[>])CC|0.1|; C(O[>])(CO[>])(CO[>]); [<][H] []}|poisson(2000)|",
+        {0: (87.20, 92.09)},
+        0.3,
+        0.1,
+        id="ionic-three-arm",
+    ),
+    pytest.param(
+        # AB2 branching: every placed unit leaves one more open port, so each
+        # unit brings an H cap of its own (42.06 + 1.01); exactly one entry-side
+        # port stays open and gets the NH2 cap (H initiator 1.01 + NH2 16.02).
+        "{[] [<]CCN([>])[>]; [<][H]; [>]N, [<][H] []}|poisson(1900)|",
+        {0: (43.07, 17.03)},
+        0.05,
+        0.1,
+        id="hyperbranched",
+    ),
+    pytest.param(
+        # Nested initiator with two exposed ports: the outer Mn counts the
+        # inner block (its own Mn) plus two H caps; the inner block counts its
+        # O initiator and no caps (both ends exit into the outer object).
+        "{[] [<]CCO[>]; {[] [<]CC(C)O[>]; O([>])[>]; [<]}|poisson(440)|[>]; [<][H] []}|poisson(2200)|",
+        {1: (58.08, 16.00), 0: (44.053, 442.02)},
+        0.05,
+        0.1,
+        id="nested-initiator",
+    ),
+    pytest.param(
+        # Nested initiator exposing one port per inner repeat unit: every
+        # exposed port ends in a Br cap whether or not a chain grew from it,
+        # so the outer end mass is the inner mean 4000 plus ~19.2 Br.
+        "{[] [<1]CC(C(=O)O)[>1]; {[] [<0]C(C)(C(=O)OCCOC(=O)C(C)(C)[>1])C[>0]; COC(=O)C(C)[>0]; [<0]Br [<1]}|gauss(4000.0, 500.0)|[>1]; [<1]Br []}|poisson(8000.0)|",
+        {0: (72.063, 5537.3)},
+        0.05,
+        2.0,
+        id="nested-initiator-exposed-ports",
+    ),
+    pytest.param(
+        # A nested object without exits hanging off a repeat unit rides with
+        # that unit: 71.06 + its mean 400.
+        "{[] [<]CC([>])C(=O)O{[>] [<]CCO[>]; ; [<]C []}|gauss(400,100)|; COC(=O)C(C)[>]; [<]Br []}|poisson(9000)|",
+        {0: (471.06, 167.00)},
+        0.1,
+        0.1,
+        id="nested-side-arm",
+    ),
+    pytest.param(
+        # Nested objects as alternating repeat units count one unit each at the
+        # mean mass of the blocks built: a nested target is drawn above 1 g/mol,
+        # which lifts gauss(2200, 1000) to 2236.06 and gauss(1300, 600) to 1323.33,
+        # so a unit adds 1779.69 on average. The end groups are the initiator and
+        # the H cap, 108.140. The chain starts with the heavier block: an odd
+        # count holds half a block difference more than an even one, which is
+        # the sequence offset, (2236.06 - 1323.33) / 4 over the counts the law
+        # draws. The two were bound as one end-group mass of 336.33.
+        "{[] [<]{[>] [<]C(=O)CCCCCO[>];; [<]}|gauss(2200.0, 1000.0)|[>1], [<1]{[>] [<]C(=O)C(C)O[>];; [<]}|gauss(1300.0, 600.0)|[>]; c1ccccc1CO[>]; [<,<1][H] []}|poisson(20000.0)|",
+        {0: (1779.69, 108.14, 228.19)},
+        0.1,
+        0.1,
+        id="nested-repeat-units",
+    ),
+    pytest.param(
+        # Two arms growing different units: the sampler draws the growing port
+        # with the bond-connector weights, so nine of ten placed units are the
+        # lighter one (0.9 x 28.05 + 0.1 x 84.16; unweighted it would be 56.11).
+        "{[] [<1]CC[>1|9|], [<2]CCCCCC[>2|1|]; O([>1|9|])[>2|1|]; [<1][H], [<2][H] []}|poisson(2000.0)|",
+        {0: (33.665, 18.01)},
+        0.05,
+        0.05,
+        id="weighted-arms",
+    ),
+    pytest.param(
+        # Weighted ports on branching units: each placed unit opens a weight-9
+        # and a weight-1 port, the slower ports pile up at the open front (3/4
+        # of it) and 3/4 of the units grow from the weight-9 ports, so a unit
+        # adds 0.75 x 42.06 + 0.25 x 98.17 and the cap of the port it leaves
+        # open, 0.25 x 1.01 (H) + 0.75 x 79.90 (Br).
+        "{[] [<1]CCN([>1|9|])[>2|1|], [<2]CCCCCCN([>1|9|])[>2|1|]; C[>1|9|]; [<1][H], [<2]Br []}|poisson(3000)|",
+        {0: (116.268, 32.69)},
+        0.05,
+        0.1,
+        id="weighted-branching",
+    ),
+    pytest.param(
+        # A port with weight 0 never opens: it neither grows nor gets an end
+        # group, so that arm stops after its first unit and only the other arm
+        # grows (unit 84.16); the end mass swaps one heavier unit for the
+        # lighter one: O 16.00 + Br 79.90 + 28.05 - 84.16.
+        "{[] [<1]CC[>1|0|], [<2]CCCCCC[>2]; O([>1])[>2]; [<1]Br, [<2]Br []}|poisson(2000.0)|",
+        {0: (84.162, 39.80)},
+        0.05,
+        0.1,
+        id="unopened-port",
+    ),
+    pytest.param(
+        # An initiator port that matches only a terminator grows nothing and
+        # is capped on every chain, so the end mass counts its Br next to the
+        # CH2 initiator and the H cap of the growing end, exactly as when the
+        # Br is written inside the initiator (BrC[>1]).
+        "{[] [<1]CC[>1]; C([>1])[>2]; [<1][H], [<2]Br []}|flory_schulz(0.1)|",
+        {0: (28.054, 94.939)},
+        0.05,
+        0.05,
+        id="initiator-capped-port",
+    ),
+    pytest.param(
+        # Nested initiator whose own initiator has two ports that grow nothing
+        # inside it and leave through its terminal bond connector: the inner
+        # object exposes both, so the outer end mass is the inner mean 440 plus
+        # two Br caps; the inner end is CH plus the H cap of its growing end.
+        "{[] [<]CCO[>]; {[] [<1]CC[>1]; C([>1])([>3])[>3]; [<1][H] [<3]}|poisson(440)|[>]; [<]Br []}|poisson(2200)|",
+        {1: (28.054, 14.027), 0: (44.053, 599.81)},
+        0.05,
+        0.1,
+        id="nested-initiator-leaving-ports",
+    ),
+    pytest.param(
+        # A nested object that can follow itself as a repeat unit is placed as
+        # often as the plain unit next to it (equal molar amounts), so the unit
+        # mass is the mean of 28.05 and the nested mean 150; the end mass is
+        # the Cl initiator plus the H cap.
+        "{[] [<]CC[>], [<]{[>] [<]NN[>];; [<]}|gauss(150, 20)|[>]; Cl[>]; [<][H] []}|poisson(3000)|",
+        {0: (89.027, 36.458)},
+        0.05,
+        0.05,
+        id="nested-repeat-unit-follows-itself",
+    ),
+    pytest.param(
+        # Nested objects three levels deep: growth enters the middle object
+        # through its plain unit or through the object nested in it, and both
+        # entries place it, so every level alternates its plain unit with its
+        # nested object one to one. A nested instance draws at least one repeat
+        # unit (its target lies above 1 g/mol), so a poisson object of mean
+        # count c is built with c / (1 - exp(-c)) units on average: 103.71 for
+        # poisson(100) on the 30.03 unit and 303.19 for poisson(300). Hence
+        # 65.88 = (28.05 + 103.71) / 2 and 167.60 = (32.00 + 303.19) / 2, with
+        # the Cl initiator and the H cap as the outer end mass.
+        TRIPLE_NESTED_SMI,
+        {2: (30.03, 0.0), 1: (65.883, 0.0), 0: (167.595, 36.458)},
+        0.05,
+        0.05,
+        id="nested-repeat-units-three-levels",
+    ),
+    pytest.param(
+        # An object whose only repeat unit is a nested object and whose end
+        # atoms are written outside it holds no atoms of its own; it is bound
+        # all the same, to the nested mean 100 per unit and no end-group mass.
+        "C{[>] [<]{[>] [<]CC[>];; [<]}|gauss(100, 10)|[>]; ; [<]}|poisson(1000)|C",
+        {0: (100.0, 0.0)},
+        0.05,
+        0.05,
+        id="object-without-own-atoms",
+    ),
+    pytest.param(
+        # A nested repeat unit without atoms of its own: its count law is bound
+        # to the mean 100 of the object nested in it, and its parent counts it
+        # as one unit next to the plain unit, at the mass of the instances
+        # built: a nested instance draws at least one of its three units on
+        # average, 300 / (1 - exp(-3)) = 315.72. Hence
+        # 171.89 = (28.05 + 315.72) / 2, with the Cl initiator and the H cap as
+        # the outer end mass.
+        "{[] [<]CC[>], [<]{[>] [<]{[>] [<]NN[>];; [<]}|gauss(100, 10)|[>];; [<]}|poisson(300)|[>]; Cl[>]; [<][H] []}|poisson(3000)|",
+        {1: (100.0, 0.0), 0: (171.886, 36.458)},
+        0.05,
+        0.05,
+        id="nested-object-without-own-atoms",
+    ),
+]
+
+
+@pytest.mark.parametrize(("smi", "expected", "unit_tol", "end_tol"), COUNT_LAW_BINDING_CASES)
+def test_count_law_bindings(smi, expected, unit_tol, end_tol):
+    """The ensemble creator binds every count law to its object's mean
+    repeat-unit mass, end-group mass and sequence offset, all read off the
+    generative graph. The offset is exactly zero unless a case gives one."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
+    bindings = ensemble_creator._count_law_bindings
+    offsets = ensemble_creator._count_law_offsets
+    assert set(bindings) == set(offsets) == set(expected)
+    for sto_gen_id, (repeat_unit_mass, end_group_mass, *sequence_offset) in expected.items():
+        bound_unit, bound_end = bindings[sto_gen_id]
+        assert bound_unit == pytest.approx(repeat_unit_mass, abs=unit_tol), f"object {sto_gen_id}: unit mass {bound_unit:.2f}"
+        assert bound_end == pytest.approx(end_group_mass, abs=end_tol), f"object {sto_gen_id}: end mass {bound_end:.2f}"
+        if sequence_offset:
+            assert offsets[sto_gen_id] == pytest.approx(sequence_offset[0], abs=end_tol), f"object {sto_gen_id}: sequence offset {offsets[sto_gen_id]:.2f}"
+        else:
+            assert offsets[sto_gen_id] == 0.0, f"object {sto_gen_id}: sequence offset {offsets[sto_gen_id]:.3g}"
+
+
+def test_count_law_bound_masses_are_the_same_in_every_build():
+    """Every build draws new node ids. Bound masses that follow them differ in
+    their last digit, which is enough for a seeded ensemble to differ from one
+    session to the next."""
+    smi = "{[] [<]CC([>])Cc1c[nH]c2ccccc12; [<][H]; [>][H] []}|poisson(2000)|"
+    bound = {tuple(g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()._count_law_bindings[0]) for _ in range(10)}
+    assert len(bound) == 1
+
+
+def test_poisson_below_end_groups_warns_and_builds_the_shortest_chains():
+    """A poisson(Mn) below the end-group mass of its stochastic object is
+    read with zero repeat units: it warns, draws the end-group mass and the
+    sampler builds the shortest chain it can (one repeat unit)."""
+    smi = "{[] [<]CCO[>]; CO[>]; [<]Br []}|poisson(100.0)|"
+    _reset_rngs(0)
+    with pytest.warns(CountLawBelowEndGroups):
+        ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
+    law = ensemble_creator.get_distributions()[0]
+    assert law.mean_count() == 0.0
+    assert law.mean_mw() == pytest.approx(110.938, abs=0.01)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        molecules = [g2rins.mol_graph_to_rdkit_mol(graph) for graph in ensemble_creator.create_ensemble(n_samples=5, output_format="mol_graph")]
+    assert [Descriptors.MolWt(m) for m in molecules] == pytest.approx([154.991] * 5, abs=0.01)
+
+
+def test_get_distributions_are_the_sampled_laws():
+    """The ensemble creator hands out the laws it samples from, keyed like the
+    ensemble output, with count laws bound so they evaluate and draw as masses."""
+    smi = "{[] [<]CCO[>]; {[] [<]CC(C)O[>]; O([>])[>]; [<]}|gauss(440.0, 50.0)|[>]; [<][H] []}|poisson(2200.0)|"
+    _reset_rngs(0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
+        distributions = ensemble_creator.get_distributions()
+        data = ensemble_creator.create_ensemble(n_samples=2, output_format="smiles", ensemble_info=True)
+    assert set(distributions) == set(data.distributions) == {0, 1}
+    for stochastic_id, text in data.distributions.items():
+        assert distributions[stochastic_id].generate_string(True) == text
+    poisson = distributions[0]
+    assert isinstance(poisson, g2rins.CountLaw)
+    assert poisson.mean_mw() == pytest.approx(2200.0)
+    assert poisson.prob_mw(2200.0) > 0
+    assert distributions[1].mean_mw() == pytest.approx(440.0)
+
+
+def test_poisson_ensemble_dispersity():
+    """A poisson(Mn) ensemble must show the Poisson count dispersity
+    1 + M_unit (Mn - M_end)/Mn^2 (the count used to be read as g/mol, which made
+    the ensemble essentially monodisperse)."""
+    smi = "{[] [<]CCO[>]; CO[>]; [<][H] []}|poisson(2000.0)|"
+    _reset_rngs(0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        molecules = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator().create_ensemble(n_samples=150, output_format="mol_graph")
+        molecules = [g2rins.mol_graph_to_rdkit_mol(graph) for graph in molecules]
+    weights = np.array([Descriptors.MolWt(m) for m in molecules])
+    mn = weights.mean()
+    dispersity = (weights * weights).sum() / weights.sum() / mn
+    assert abs(mn - 2000.0) / 2000.0 < 0.05, f"Mn {mn:.0f}"
+    exact_d = 1.0 + 44.053 * (2000.0 - 32.042) / 2000.0**2  # end groups CH3O + H
+    assert abs(dispersity - exact_d) < 0.008, f"D {dispersity:.4f} vs {exact_d:.4f}"
+
+
+def test_weighted_ports_ensemble_carries_the_law_mean_count():
+    """Unequal bond-connector weights on two arms decide which arm grows, so
+    they weight the mean repeat-unit mass: the chains must carry the law's mean
+    number of repeat units (read with unweighted frequencies the law expected
+    35 repeat units where the sampler placed 59)."""
+    smi = "{[] [<1]CC[>1|9|], [<2]CCCCCC[>2|1|]; O([>1|9|])[>2|1|]; [<1][H], [<2][H] []}|poisson(2000.0)|"
+    n_samples = 150
+    _reset_rngs(0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
+        data = ensemble_creator.create_ensemble(n_samples=n_samples, output_format="smiles", ensemble_info=True)
+    repeat_units = sum(info["count"] for unit_id, info in data.units.items() if unit_id.startswith("R")) / n_samples
+    mean_count = ensemble_creator.get_distributions()[0].mean_count()
+    assert repeat_units == pytest.approx(mean_count, rel=0.05), f"{repeat_units:.1f} repeat units per chain vs the law's {mean_count:.1f}"
+
+
+def test_flory_schulz_ensemble_number_fraction():
+    """flory_schulz(a) grows geometric repeat-unit counts: Mn = M_end + M_unit/a
+    and a dispersity near 2 - a. Every chain holds exactly the count drawn, so the
+    sample has the spread of a geometric law itself: over 1000 chains its dispersity
+    is 1.89 with a standard deviation of 0.06 (the long chains decide it)."""
+    smi = "{[] [<]CCO[>]; CO[>]; [<][H] []}|flory_schulz(0.05)|"
+    _reset_rngs(0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        molecules = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator().create_ensemble(n_samples=1000, output_format="mol_graph")
+        molecules = [g2rins.mol_graph_to_rdkit_mol(graph) for graph in molecules]
+    weights = np.array([Descriptors.MolWt(m) for m in molecules])
+    mn = weights.mean()
+    dispersity = (weights * weights).sum() / weights.sum() / mn
+    target_mn = 32.042 + 44.053 / 0.05
+    assert abs(mn - target_mn) / target_mn < 0.15, f"Mn {mn:.0f} vs {target_mn:.0f}"
+    assert 1.65 < dispersity < 2.15, f"D {dispersity:.3f}"
+    # Number fraction a (1 - a)^(N - 1): one chain in twenty holds a single repeat unit.
+    single = np.mean(np.isclose(weights, 32.042 + 44.053, atol=0.01))
+    assert 0.03 < single < 0.075, f"share of one-unit chains {single:.3f}"
+
+
+def _quiet_creator(smi):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
+
+
+def _placed_repeat_units(ensemble_creator, units):
+    """Repeat units among the units of one chain, from the unit counts molecule_info returns."""
+    labels = g2rins.derive_unit_labels(ensemble_creator._generative_graph).unit_id
+    return sum(count for unit, count in units.items() if labels[next(iter(unit.nodes(data=True)))[1]["origin_idx"]].startswith("R"))
+
+
+def _sanitized_molecule(mol_graph):
+    molecule = g2rins.mol_graph_to_rdkit_mol(mol_graph)
+    Chem.SanitizeMol(molecule)
+    return molecule
+
+
+@pytest.fixture
+def count_law_draws(monkeypatch):
+    """(stochastic object, repeat-unit count) of every count-law draw, in the order the sampler made them."""
+    draws = []
+    tracker_class = g2rins.ensemble_creator._StochasticObjectTracker
+    original = tracker_class._draw_count_target
+
+    def recording(tracker, sto_atom_id, sto_gen_id, lower=None, upper=None):
+        mass = original(tracker, sto_atom_id, sto_gen_id, lower=lower, upper=upper)
+        draws.append((sto_gen_id, tracker.target_units(sto_atom_id)))
+        return mass
+
+    monkeypatch.setattr(tracker_class, "_draw_count_target", recording)
+    return draws
+
+
+def _outer_draw(draws):
+    """Repeat units drawn for the outermost object of the chain just sampled; a zero draw is built with one."""
+    return max(next(units for sto_gen_id, units in draws if sto_gen_id == 0), 1)
+
+
+# The polymers of the count-law tests below, each with a target in its usual range.
+# Poly(PEG methyl ether methacrylate) by ATRP from ethyl 2-bromoisobutyrate: every backbone unit carries a
+# methoxy-PEG side chain (about nine ethylene oxide units at 400 g/mol). Filled with the side-chain law and the backbone law.
+PEG_METHACRYLATE_BRUSH = "{[] [<]CC(C)(C(=O)O{[>] [<]CCO[>];; [<]}|%s|C)[>]; CCOC(=O)C(C)(C)[>]; [<]Br []}|%s|"
+# Multiblock of poly(caprolactone) and poly(lactide) blocks that alternate from a benzyl alcohol start, hydroxyl end.
+# Filled with the Mn of the caprolactone blocks, the Mn of the lactide blocks and the law of the chain.
+CAPROLACTONE_LACTIDE_MULTIBLOCK = "{[] [<]{[>] [<]C(=O)CCCCCO[>];; [<]}|poisson(%s)|[>1], [<1]{[>] [<]C(=O)C(C)O[>];; [<]}|poisson(%s)|[>]; c1ccccc1CO[>]; [<,<1][H] []}|%s|"
+# Ethylene-propylene copolymer with hydrogen ends, written without an initiator. Filled with the two molar amounts and the law.
+ETHYLENE_PROPYLENE = "{[] [<]CC[>]%s, [<]CC(C)[>]%s; ; [<][H] []}|%s|"
+# Polystyrene grown by ATRP from a methoxy-PEG 750 2-bromoisobutyrate macroinitiator.
+PEG_MACROINITIATOR_POLYSTYRENE = "{[] [<]CC(c1ccccc1)[>]; {[] [<]CCO[>]; CO[>]; [<]}|poisson(750)|C(=O)C(C)(C)[>]; [<]Br []}|poisson(2500)|"
+# PEO-b-PHEMA-b-PtBA by three consecutive polymerization steps (Jin et al., Soft Matter 2011, 7, 11194): every law is that of the chain grown so far.
+ABC_TRIBLOCK = "{[] [<]CC([>])C(=O)OC(C)(C)C; {[] [<]CC([>])(C)C(=O)OCCO; {[] [<]CCO[>]; CO[>]; [<]}|poisson(3000)|CCOC(=O)C(C)(C)[>]; [<]}|poisson(6000)|[>]; [<]Br []}|poisson(10000)|"
+# PEO-PPO-PEO triblocks: poly(ethylene oxide) grown from both ends of a poly(propylene oxide) block of about 7 units (the
+# paper's model triblock, 440 and 2200 g/mol) and of about 70 units (Pluronic P123, 4080 and 5800 g/mol).
+# Filled with the Mn of the central block and the Mn of the whole chain.
+PLURONIC = "{[] [<]CCO[>]; {[] [<]CC(C)O[>]; O([>])[>]; [<]}|poisson(%s)|[>]; [<][H] []}|poisson(%s)|"
+# PMMA grown by free-radical polymerization from a methoxy-PEG 2000 macro-azo initiator (4-cyanopentanoate link), about 50 units.
+PEG_AZO_MACROINITIATOR_PMMA = "{[] [<]CC(C)(C(=O)OC)[>]; {[] [<]CCO[>]; CO[>]; [<]}|poisson(2000)|C(=O)CCC(C)(C#N)[>]; [<][H] []}|flory_schulz(0.02)|"
+# Poly(PEG methyl ether methacrylate) grown by ATRP from a methoxy-PEG 2000 2-bromoisobutyrate macroinitiator: about 20 backbone
+# units, each with a methoxy-PEG side chain of about nine ethylene oxide units.
+PEG_MACROINITIATOR_PEG_METHACRYLATE_BRUSH = "{[] [<]CC(C)(C(=O)O{[>] [<]CCO[>];; [<]}|poisson(400)|C)[>]; {[] [<]CCO[>]; CO[>]; [<]}|poisson(2000)|C(=O)C(C)(C)[>]; [<]Br []}|poisson(12000)|"
+# PMMA grown by ATRP in one pot from ethyl 2-bromoisobutyrate and from a methoxy-PEG 5000 2-bromoisobutyrate macroinitiator, about 74 units.
+PMMA_FROM_TWO_INITIATORS = "{[] [<]CC(C)(C(=O)OC)[>]; CCOC(=O)C(C)(C)[>], {[] [<]CCO[>]; CO[>]; [<]}|poisson(5000)|C(=O)C(C)(C)[>]; [<]Br []}|poisson(10000)|"
+# PMMA grown by ATRP in one pot from a methoxy-PEG 750 and a methoxy-PEG 5000 2-bromoisobutyrate macroinitiator, about 70 units.
+PMMA_FROM_A_SHORT_AND_A_LONG_PEG_MACROINITIATOR = (
+    "{[] [<]CC(C)(C(=O)OC)[>]; {[] [<]CCO[>]; CO[>]; [<]}|poisson(750)|C(=O)C(C)(C)[>], {[] [<]CCO[>]; CO[>]; [<]}|poisson(5000)|C(=O)C(C)(C)[>]; [<]Br []}|poisson(10000)|"
+)
+# mPEG 2000 in a poly(propylene oxide) diblock that is given 2300 g/mol, too close to the block: 11% of the block's draws exceed the diblock's.
+OVERLAPPING_PEG_PPO_DIBLOCK = "{[] [<]CC(C)O[>]; {[] [<]CCO[>]; CO[>]; [<]}|gauss(2000.0, 200.0)|[>]; [<][H] []}|poisson(2300.0)|"
+# Poly(dimethylsiloxane) from the anionic ring-opening of D3: n-butyl start, trimethylsilyl end.
+PDMS = "CCCC{[>] [<][Si](C)(C)O[>];;[<]}|poisson(2000)|[Si](C)(C)C"
+
+
+@pytest.mark.parametrize(
+    "smi",
+    [
+        pytest.param("{[] [<]CC(c1ccccc1)[>], [<]CC(C)(C(=O)OCCCCCCCCCCCCCCCCCC)[>]; CCOC(=O)C(C)(C)[>]; [<]Br []}|poisson(5000)|", id="atrp"),
+        pytest.param("{[] [<]CC(c1ccccc1)[>], [<]CC(C)(C(=O)OCCCCCCCCCCCCCCCCCC)[>]; N#CC(C)(C)[>]; [<][H] []}|flory_schulz(0.02)|", id="free-radical"),
+    ],
+)
+def test_count_law_chain_holds_the_repeat_units_it_drew(count_law_draws, smi):
+    """A count law stops on the repeat units it drew, whatever they weigh. In a copolymer of
+    styrene (104 g/mol) and stearyl methacrylate (339 g/mol), by ATRP to 5 kg/mol or by free
+    radical polymerization to 11 kg/mol, a draw of N units used to be read as the mass of N
+    average units: a chain rich in styrene kept growing and one rich in the methacrylate
+    stopped early. Of 100 chains, 18 (ATRP) and 20 (free radical) held the count drawn."""
+    ensemble_creator = _quiet_creator(smi)
+    for seed in range(40):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sample = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed), molecule_info=True)
+        assert _placed_repeat_units(ensemble_creator, sample[1]) == _outer_draw(count_law_draws), f"seed {seed}"
+
+
+def test_count_law_counts_a_unit_with_its_nested_object_once(count_law_draws):
+    """A declared repeat unit that carries a nested object is one repeat unit of the count, not
+    one per piece (its atoms, the nested object, the atoms after it). The backbone of a PEG
+    methacrylate brush holds the methacrylate units drawn, and the bound repeat-unit mass is
+    that of the whole unit: the 100.117 g/mol of its own atoms and the mean side chain (the
+    400 g/mol of its law, over the draws of at least one ethylene oxide unit). Counted piece
+    by piece, the law of a 10 kg/mol brush reported 58.4 repeat units per chain where the
+    sampler placed 20.2, and no chain of 40 held the count drawn for it."""
+    ensemble_creator = _quiet_creator(PEG_METHACRYLATE_BRUSH % ("poisson(400)", "poisson(10000)"))
+    unit_mass, end_mass = ensemble_creator._count_law_bindings[0]
+    side_chain = 400.0 / (1.0 - np.exp(-400.0 / 44.053))
+    assert unit_mass == pytest.approx(100.117 + side_chain, abs=0.01)
+    assert end_mass == pytest.approx(115.152 + 79.904, abs=0.01)  # ethyl isobutyrate start and Br
+    ester = Chem.MolFromSmarts("[CX3](=O)[OX2]")
+    for seed in range(15):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        backbone_units = len(molecule.GetSubstructMatches(ester)) - 1  # the initiator holds one ester
+        assert backbone_units == _outer_draw(count_law_draws), f"seed {seed}"
+
+
+def test_last_repeat_unit_keeps_the_atoms_after_its_nested_object():
+    """A repeat unit that carries a nested object is finished after its level reaches the
+    count: the atoms that follow the nested object are placed, also on the last unit. Every
+    side chain of a PEG methacrylate brush ends in its methyl group; on the last backbone
+    unit it used to be replaced by the level's end group, and 21 of 40 chains had one side
+    chain that ended in a hydroxyl."""
+    ensemble_creator = _quiet_creator(PEG_METHACRYLATE_BRUSH % ("poisson(400)", "poisson(10000)"))
+    ester = Chem.MolFromSmarts("[CX3](=O)[OX2]")
+    methyl_ether = Chem.MolFromSmarts("[CH3][OX2][CH2]")
+    for seed in range(15):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        side_chains = len(molecule.GetSubstructMatches(ester)) - 1  # the initiator holds one ester
+        assert len(molecule.GetSubstructMatches(methyl_ether)) == side_chains > 0, f"seed {seed}"
+        assert sum(1 for atom in molecule.GetAtoms() if atom.GetSymbol() == "Br") == 1
+
+
+def test_linker_of_a_macroinitiator_is_no_repeat_unit():
+    """The atoms between a nested initiator and the first repeat unit belong to the chain
+    start. Polystyrene grown by ATRP from a methoxy-PEG 750 2-bromoisobutyrate macroinitiator
+    binds the mass of one styrene per repeat unit, and its end-group mass is that of the PEG
+    block, the isobutyrate linker (70.091 g/mol) and Br. Counted as the first repeat unit, the
+    linker left the end groups one styrene short of their mass (795.843 g/mol). The chains
+    themselves grow to the mass of the drawn count (see
+    test_poisson_object_grown_from_a_nested_object_reaches_the_mass_of_its_count)."""
+    ensemble_creator = _quiet_creator(PEG_MACROINITIATOR_POLYSTYRENE)
+    unit_mass, end_mass = ensemble_creator._count_law_bindings[0]
+    assert unit_mass == pytest.approx(104.152, abs=0.005)
+    assert end_mass == pytest.approx(750.0 + 70.091 + 79.904, abs=0.01)
+    assert ensemble_creator.get_distributions()[0].mean_mw() == pytest.approx(2500.0)
+
+
+def test_count_law_unit_placed_in_three_pieces_binds_its_own_mass(count_law_draws):
+    """A repeat unit with a nested object in its backbone reaches the chain in three pieces: its
+    first atoms, the nested object and the atoms after it. In a methanol-quenched poly(ether
+    urethane) of PTMO 1000 and MDI, one repeat unit is the ether oxygen, the PTMO block and
+    the urethane piece, 1268.273 g/mol, and the end groups are H and OCH3. Whole generations
+    averaged one by one weighed the three pieces unevenly: the unit was bound as 1253.348
+    g/mol and the difference went into the end-group mass."""
+    smi = "{[] [<]O{[>] [<]CCCCO[>];; [<]}|poisson(1000)|C(=O)Nc1ccc(Cc2ccc(NC(=O)[>])cc2)cc1; [H][>]; [<]OC []}|flory_schulz(0.05)|"
+    ensemble_creator = _quiet_creator(smi)
+    unit_mass, end_mass = ensemble_creator._count_law_bindings[0]
+    block = 1000.0 / (1.0 - np.exp(-1000.0 / 72.107))
+    assert unit_mass == pytest.approx(15.999 + block + 252.273, abs=0.01)
+    assert end_mass == pytest.approx(1.008 + 31.034, abs=0.01)
+    urethane = Chem.MolFromSmarts("[OX2][CX3](=O)[NX3;H1]c")
+    for seed in range(3):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        assert len(molecule.GetSubstructMatches(urethane)) == 2 * _outer_draw(count_law_draws), f"seed {seed}"
+        assert len(molecule.GetSubstructMatches(Chem.MolFromSmarts("[CH3][OX2][CX3](=O)[NX3]"))) == 1
+
+
+@pytest.mark.parametrize(
+    ("smi", "own_atoms", "blocks", "end_groups", "marker", "per_unit", "on_ends"),
+    [
+        pytest.param(
+            # PEG-block-PPG methacrylate by ATRP: in every unit the PEG block is joined to a PPG block, which a methyl group ends.
+            "{[] [<]CC(C)(C(=O)O{[>] [<]CCO[>];; [<]}|poisson(400)|{[>] [<]CC(C)O[>];; [<]}|poisson(400)|C)[>]; CCOC(=O)C(C)(C)[>]; [<]Br []}|poisson(10000)|",
+            100.117,
+            ((400.0, 44.053), (400.0, 58.080)),
+            115.152 + 79.904,
+            "[CX3](=O)[OX2]",
+            1,
+            1,
+            id="joined-blocks",
+        ),
+        pytest.param(
+            # Poly(ether urethane) of PTMO 1000 and MDI with methyl ends, the repeat unit written from its PTMO block.
+            "{[] [<]{[>] [<]CCCCO[>];; [<]}|poisson(1000)|C(=O)Nc1ccc(Cc2ccc(NC(=O)O[>])cc2)cc1; CO[>]; [<]C []}|flory_schulz(0.1)|",
+            268.272,
+            ((1000.0, 72.107),),
+            31.034 + 15.035,
+            "[OX2][CX3](=O)[NX3;H1]c",
+            2,
+            0,
+            id="unit-begins-with-its-block",
+        ),
+        pytest.param(
+            # Multiblock of poly(ethylene oxide) and poly(propylene oxide) blocks with nothing between them.
+            "{[] [<]{[>] [<]CCO[>];; [<]}|poisson(1000)|{[>] [<]CC(C)O[>];; [<]}|poisson(1000)|[>]; CO[>]; [<][H] []}|poisson(12000)|",
+            0.0,
+            ((1000.0, 44.053), (1000.0, 58.080)),
+            31.034 + 1.008,
+            "[CH2][CH2][OX2][CH2][CH]([CH3])[OX2]",
+            1,
+            0,
+            id="unit-of-two-blocks",
+        ),
+    ],
+)
+def test_count_law_counts_a_unit_in_pieces_once(count_law_draws, smi, own_atoms, blocks, end_groups, marker, per_unit, on_ends):
+    """A repeat unit with nested objects reaches the chain in pieces, and only the piece that
+    growth enters is a unit of the count. The others are placed by forced transitions, into a
+    nested object and out of it, and ride with that unit: a block joined to another one, and the
+    atoms after a block the unit begins with. Counted piece by piece, the law of the PEG-block-PPG
+    methacrylate reported 30.5 repeat units per chain where the sampler placed 10.4."""
+    ensemble_creator = _quiet_creator(smi)
+    unit_mass, end_mass = ensemble_creator._count_law_bindings[0]
+    assert unit_mass == pytest.approx(own_atoms + sum(_built_block_mass(mn, unit) for mn, unit in blocks), abs=0.01)
+    assert end_mass == pytest.approx(end_groups, abs=0.01)
+    assert ensemble_creator._count_law_offsets[0] == 0.0
+    pattern = Chem.MolFromSmarts(marker)
+    for seed in range(8):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        assert len(molecule.GetSubstructMatches(pattern, maxMatches=10000)) - on_ends == per_unit * _outer_draw(count_law_draws), f"seed {seed}"
+
+
+def test_joined_blocks_hold_their_own_drawn_count(monkeypatch):
+    """PEG-block-PPG methacrylate by ATRP: the PPG block opens at a forced transition out of the
+    PEG block. Its first unit counts like every other, and under a backbone that stops on a count
+    neither block is drawn under a mass limit. The units are read off the finished chain, because
+    the tracker's own count is what a missing count would leave short."""
+    draws = {}
+    tracker_class = g2rins.ensemble_creator._StochasticObjectTracker
+    original = tracker_class._draw_count_target
+
+    def recording(tracker, sto_atom_id, sto_gen_id, lower=None, upper=None):
+        mass = original(tracker, sto_atom_id, sto_gen_id, lower=lower, upper=upper)
+        if sto_gen_id > 0:
+            draws[sto_atom_id] = (max(tracker.target_units(sto_atom_id), 1), upper)
+        return mass
+
+    monkeypatch.setattr(tracker_class, "_draw_count_target", recording)
+    ensemble_creator = _quiet_creator("{[] [<]CC(C)(C(=O)O{[>] [<]CCO[>];; [<]}|poisson(400)|{[>] [<]CC(C)O[>];; [<]}|poisson(400)|C)[>]; CCOC(=O)C(C)(C)[>]; [<]Br []}|poisson(10000)|")
+    for seed in range(8):
+        draws.clear()
+        mol_graph = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed))
+        owners = [owner for owner, _unit in {(data["owner_sto_atom_id"], data["unit_index"]) for _node, data in mol_graph.nodes(data=True)}]
+        assert draws and {limit for _units, limit in draws.values()} == {np.inf}, f"seed {seed}"
+        assert {block: owners.count(block) for block in draws} == {block: units for block, (units, _limit) in draws.items()}, f"seed {seed}"
+
+
+def test_count_law_zero_draw_builds_one_repeat_unit(count_law_draws):
+    """The minimum-chain exception: the first repeat unit is placed before a chain can stop,
+    so a draw of zero repeat units builds the shortest chain. PEG 200 holds 4.13 repeat units
+    on average; 1.6 % of its chains draw none and come out as ethylene glycol, so the Mn of
+    the ensemble lies 0.7 g/mol above the law's mean (that share of one repeat unit)."""
+    ensemble_creator = _quiet_creator("{[] [<]CCO[>]; O[>]; [<][H] []}|poisson(200)|")
+    assert ensemble_creator.get_distributions()[0].mean_count() == pytest.approx((200 - 18.015) / 44.053)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        molecules = [g2rins.mol_graph_to_rdkit_mol(graph) for graph in ensemble_creator.create_ensemble(n_samples=1, output_format="mol_graph", seed=22)]
+    assert count_law_draws[0] == (0, 0.0)
+    assert Chem.MolToSmiles(Chem.RemoveHs(molecules[0])) == "OCCO"
+    assert Descriptors.MolWt(molecules[0]) == pytest.approx(62.068, abs=0.01)
+
+
+def test_count_law_binding_combines_start_paths_by_their_probability():
+    """A chain stays on the path it starts on, so the mass a repeat unit adds is that of each
+    path weighted by its start probability. A blend written as one object: a
+    methoxide-initiated polyether of 2 kg/mol in which one chain in a hundred grows glycidol
+    into hyperbranched polyglycerol (74.079 g/mol per unit, each of which opens a second port)
+    and the others ethylene oxide into methoxy-PEG. Pooling the open ports let the branching
+    path outweigh its 1 % of the chains: the law reported 27.0 repeat units per chain where
+    150 chains held 44.8."""
+    smi = "{[] [<1]CCO[>1], [<2]CC(CO[>2])O[>2]; CO[>1]|0.99|, CO[>2]|0.01|; [<1][H], [<2][H] []}|poisson(2000)|"
+    n_samples = 150
+    ensemble_creator = _quiet_creator(smi)
+    unit_mass, end_mass = ensemble_creator._count_law_bindings[0]
+    assert unit_mass == pytest.approx(0.99 * 44.053 + 0.01 * 74.079, abs=0.005)
+    assert end_mass == pytest.approx(32.042, abs=0.005)  # CH3O and H on either path
+    mean_count = ensemble_creator.get_distributions()[0].mean_count()
+    assert mean_count == pytest.approx((2000.0 - 32.042) / 44.353, abs=0.01)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        data = ensemble_creator.create_ensemble(n_samples=n_samples, output_format="smiles", ensemble_info=True, seed=0)
+    repeat_units = sum(info["count"] for unit_id, info in data.units.items() if unit_id.startswith("R")) / n_samples
+    assert repeat_units == pytest.approx(mean_count, rel=0.05), f"{repeat_units:.1f} repeat units per chain vs the law's {mean_count:.1f}"
+
+
+@pytest.mark.parametrize("stop_probability", [0.01, 0.008])
+def test_count_law_end_mass_is_the_mean_over_the_drawn_counts(count_law_draws, stop_probability):
+    """The fixed part of the chain mass is averaged over the counts the law draws, and its fit
+    settles. A nylon-6,6 chain that starts at an amine end holds an odd number of residues
+    when it ends on a diamine (two H ends, 2.016 g/mol, and one diamine more than diacids,
+    which adds half their mass difference to count times the mean residue) and an even number
+    when it ends on a diacid (H and OH, 18.015 g/mol). The end-group mass is the mean of the
+    two ends and the sequence offset the mean of the residue term. Read at the mean count
+    alone, one fixed mass was bound, that of an even count at flory_schulz(0.01), 18.015
+    g/mol, and that of an odd one at flory_schulz(0.008), 3.048."""
+    smi = "{[] [<1]NCCCCCCN[>2], [<2]C(=O)CCCCC(=O)[>1]; [H][>1]; [<1]O, [<2][H] []}|flory_schulz(%s)|" % stop_probability
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
+    assert not [warning for warning in caught if issubclass(warning.category, CountLawFitNotConverged)]
+    unit_mass, end_mass = ensemble_creator._count_law_bindings[0]
+    diamine, diacid = 114.192, 112.128  # NH(CH2)6NH and CO(CH2)4CO
+    odd = 1.0 / (2.0 - stop_probability)  # share of chains with an odd number of residues
+    assert unit_mass == pytest.approx(0.5 * (diamine + diacid), abs=0.005)
+    # Beyond the first 64 counts the law is read over a window of 64 counts around its mean, which is good to 0.04 g/mol here.
+    assert end_mass == pytest.approx(odd * 2 * 1.008 + (1.0 - odd) * (1.008 + 17.007), abs=0.05)
+    assert ensemble_creator._count_law_offsets[0] == pytest.approx(odd * 0.5 * (diamine - diacid), abs=0.005)
+    amide = Chem.MolFromSmarts("[CX3](=O)[NX3;H1]")
+    amine_end = Chem.MolFromSmarts("[CH2][NX3;H2]")
+    acid_end = Chem.MolFromSmarts("[CX3](=O)[OX2;H1]")
+    for seed in range(4):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        residues = _outer_draw(count_law_draws)
+        assert len(molecule.GetSubstructMatches(amide)) == residues - 1, f"seed {seed}"
+        assert len(molecule.GetSubstructMatches(acid_end)) == (1 if residues % 2 == 0 else 0)
+        assert len(molecule.GetSubstructMatches(amine_end)) == (1 if residues % 2 == 0 else 2)
+
+
+@pytest.mark.parametrize("mn", [500.0, 900.0, 2150.0])
+def test_poisson_end_groups_do_not_depend_on_its_mean(mn):
+    """The end groups of a methoxy-PEG tosylate weigh 186.225 g/mol whatever Mn asks for: the
+    tosylates of mPEG 350, mPEG 750 and mPEG 2000 bind the same masses, and a chain is the
+    methyl ether of a PEG whose other end is the sulfonate ester."""
+    smi = "{[] [<]CCO[>]; CO[>]; [<]S(=O)(=O)c1ccc(C)cc1 []}|poisson(%s)|" % mn
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
+    assert not [warning for warning in caught if issubclass(warning.category, (CountLawBelowEndGroups, CountLawFitNotConverged))]
+    assert ensemble_creator._count_law_bindings[0] == (pytest.approx(44.053, abs=0.005), pytest.approx(186.225, abs=0.01))
+    assert ensemble_creator.get_distributions()[0].mean_count() == pytest.approx((mn - 186.225) / 44.053, abs=0.001)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(0)))
+    assert len(molecule.GetSubstructMatches(Chem.MolFromSmarts("[CH3][OX2][CH2]"))) == 1
+    assert len(molecule.GetSubstructMatches(Chem.MolFromSmarts("[CH2][OX2][SX4](=O)(=O)c1ccc([CH3])cc1"))) == 1
+
+
+SCALED_MOLAR_AMOUNT_CASES = [
+    # No initiator: the chain starts at a repeat unit. The 6.224 g/mol are the hydrogens of both ends (2.016) and
+    # 4.208 because the sampler starts such a chain at either repeat unit alike, so half the chains start at
+    # propylene, which holds a fifth of the units.
+    pytest.param(ETHYLENE_PROPYLENE % ("%s", "%s", "flory_schulz(0.006)"), (30.859, 6.224), id="no-initiator"),
+    pytest.param("C{[>] [<]CC[>]%s, [<]CC(C)[>]%s; ; [<][H] []}|flory_schulz(0.006)|", (30.859, 1.008), id="entered-from-a-methyl"),
+    # Styrene / methyl methacrylate grown from a methoxy-PEG 2000 macroinitiator.
+    pytest.param(
+        "{[] [<]CC(c1ccccc1)[>]%s, [<]CC(C)(C(=O)OC)[>]%s; {[] [<]CCO[>]; CO[>]; [<]}|poisson(2000)|C(=O)C(C)(C)[>]; [<]Br []}|poisson(12000)|",
+        (0.8 * 104.152 + 0.2 * 100.117, 2000.0 + 70.091 + 79.904),
+        id="macroinitiator",
+    ),
+    pytest.param(
+        "{[] [<]CC(c1ccccc1)[>]%s, [<]CC(C)(C(=O)OCCCCCCCCCCCCCCCCCC)[>]%s; CCOC(=O)C(C)(C)[>]; [<]Br []}|poisson(5000)|",
+        (0.8 * 104.152 + 0.2 * 338.576, 115.152 + 79.904),
+        id="atrp",
+    ),
+]
+
+
+@pytest.mark.parametrize(("template", "expected"), SCALED_MOLAR_AMOUNT_CASES)
+def test_count_law_bindings_ignore_the_scale_of_molar_amounts(template, expected):
+    """Molar amounts are ratios: 4:1, 0.8:0.2 and 2:0.5 bind the same masses. A chain that
+    nothing starts used to count one capped end per unit of molar amount: the hydrogen ends
+    of an ethylene-propylene copolymer written without an initiator were bound as 5.040,
+    1.008 and 2.520 g/mol for the three spellings. Chains with a start never depended on it."""
+    bindings = [_quiet_creator(template % spelling)._count_law_bindings for spelling in (("|4|", "|1|"), ("|0.8|", "|0.2|"), ("|2|", "|0.5|"))]
+    assert bindings[0][0] == pytest.approx(expected, abs=0.01)
+    for other in bindings[1:]:
+        assert set(other) == set(bindings[0])
+        for sto_gen_id, masses in bindings[0].items():
+            assert other[sto_gen_id] == pytest.approx(masses, rel=1e-9)
+
+
+def test_scaled_molar_amounts_give_the_same_seeded_chains():
+    """The two spellings of one composition return the same seeded chains, each a saturated
+    hydrocarbon. A string without an initiator is sampled from its repeat units on request
+    only (use_repeat_units_as_source). Of 40 seeded chains of this ethylene-propylene
+    copolymer, 37 were the same."""
+    chains = []
+    for spelling in (("|4|", "|1|"), ("|0.8|", "|0.2|")):
+        ensemble_creator = _quiet_creator(ETHYLENE_PROPYLENE % (*spelling, "flory_schulz(0.006)"))
+        sampled = []
+        for seed in range(12):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                mol_graph = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed), use_repeat_units_as_source=True)
+            sampled.append(g2rins.mol_graph_to_smiles(mol_graph))
+        chains.append(sampled)
+    assert chains[0] == chains[1]
+    for chain in chains[0]:
+        symbols = [atom.GetSymbol() for atom in Chem.AddHs(Chem.MolFromSmiles(chain)).GetAtoms()]
+        assert set(symbols) == {"C", "H"}
+        assert symbols.count("H") == 2 * symbols.count("C") + 2
+
+
+# RAFT multiblock (2-cyano-2-propyl dithiobenzoate) of two alternating blocks at 16 kg/mol. Filled with the
+# repeat unit and the Mn of the first block and of the second.
+RAFT_MULTIBLOCK = "{[] [<]{[>] [<]%s[>];; [<]}|poisson(%s)|[>1], [<1]{[>] [<]%s[>];; [<]}|poisson(%s)|[>]; N#CC(C)(C)[>]; [<,<1]SC(=S)c1ccccc1 []}|poisson(16000)|"
+POLYSTYRENE_BLOCK = ("CC(c1ccccc1)", "3000")
+PEG_METHACRYLATE_BRUSH_BLOCK = ("CC(C)(C(=O)O{[>] [<]CCO[>];; [<]}|poisson(400)|C)", "5000")
+
+
+def _built_block_mass(mn, unit_mass):
+    """Mean mass of a nested poisson(mn) block without end groups: it is drawn above the 1 g/mol floor, so none is empty."""
+    return mn / (1.0 - np.exp(-mn / unit_mass))
+
+
+def _object_with_unit_mass(ensemble_creator, unit_mass):
+    return next(sto_gen_id for sto_gen_id, (bound_unit, _end) in ensemble_creator._count_law_bindings.items() if abs(bound_unit - unit_mass) < 0.01)
+
+
+@pytest.mark.parametrize("first", ["polystyrene", "brush"])
+def test_alternating_blocks_bind_their_end_groups_and_a_sequence_offset(count_law_draws, first):
+    """Units that alternate make the repeat units of a chain weigh more or less than count times
+    their mean mass: a chain with an odd count holds one more of its first unit. That is the
+    sequence offset of a count law. It is bound next to the end-group mass, which stays the mass
+    of the end groups. A RAFT multiblock of 3000 g/mol polystyrene blocks and 5000 g/mol PEG
+    methacrylate brush blocks at 16 kg/mol carries 221.336 g/mol of end groups (2-cyano-2-propyl
+    and dithiobenzoate) whichever block comes first; the offset is -517 g/mol with the
+    polystyrene block first and +522 g/mol with the brush block first. The two used to be one
+    end-group mass, floored at zero: with the polystyrene block first the law read 4.00 blocks
+    per chain where 4.07 meet the target, 300 g/mol of Mn short."""
+    blocks = (POLYSTYRENE_BLOCK, PEG_METHACRYLATE_BRUSH_BLOCK) if first == "polystyrene" else (PEG_METHACRYLATE_BRUSH_BLOCK, POLYSTYRENE_BLOCK)
+    ensemble_creator = _quiet_creator(RAFT_MULTIBLOCK % (*blocks[0], *blocks[1]))
+    styrene, brush_unit = 104.152, 100.117 + _built_block_mass(400.0, 44.053)
+    block_mass = {POLYSTYRENE_BLOCK: _built_block_mass(3000.0, styrene), PEG_METHACRYLATE_BRUSH_BLOCK: _built_block_mass(5000.0, brush_unit)}
+    first_mass, second_mass = block_mass[blocks[0]], block_mass[blocks[1]]
+    unit = 0.5 * (first_mass + second_mass)
+    end = 68.099 + 153.237  # 2-cyano-2-propyl and dithiobenzoate
+    # An odd count holds half a block difference more than count times the mean block; a zero draw is built as one block.
+    offset = 0.0
+    for _ in range(100):
+        mean_count = (16000.0 - end - offset) / unit
+        offset = (0.5 * (1.0 - np.exp(-2.0 * mean_count)) + np.exp(-mean_count)) * 0.5 * (first_mass - second_mass)
+    assert (offset < 0) == (first == "polystyrene")
+    assert ensemble_creator._count_law_bindings[0] == (pytest.approx(unit, abs=0.01), pytest.approx(end, abs=0.01))
+    assert ensemble_creator._count_law_offsets[0] == pytest.approx(offset, abs=0.05)
+    law = ensemble_creator.get_distributions()[0]
+    assert law.mean_count() == pytest.approx(mean_count, abs=1e-3)
+    assert law.mean_mw() == pytest.approx(16000.0 + max(-offset, 0.0) * np.exp(-mean_count), abs=0.05)
+    assert law.mw_of_count(0) == pytest.approx(max(end + offset, end))  # no count is reported lighter than the end groups
+
+    # Mn by hand over the counts the law draws: the end groups and the blocks each count is built with. It is the
+    # requested target plus one mean block times the share of zero draws built with one block.
+    counts = np.arange(0, 80)
+    built = np.maximum(counts, 1)
+    chain_masses = end + np.ceil(built / 2) * first_mass + np.floor(built / 2) * second_mass
+    weights = law._distribution.pmf(counts)
+    assert float(weights @ chain_masses) == pytest.approx(16000.0 + weights[0] * unit, abs=1.0)
+
+    # The chains: blocks in the declared order, one start and one end group, and a mass that follows the law.
+    first_id = _object_with_unit_mass(ensemble_creator, styrene if first == "polystyrene" else brush_unit)
+    second_id = _object_with_unit_mass(ensemble_creator, brush_unit if first == "polystyrene" else styrene)
+    nitrile = Chem.MolFromSmarts("[CX2]#[NX1]")
+    dithioester = Chem.MolFromSmarts("[CX3](=[SX1])[SX2]")
+    deviations = []
+    for seed in range(20):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sample = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed), molecule_info=True)
+        drawn = int(_outer_draw(count_law_draws))
+        tracked = sample[4]
+        assert len(tracked.get(first_id, [])) == (drawn + 1) // 2, f"seed {seed}"
+        assert len(tracked.get(second_id, [])) == drawn // 2, f"seed {seed}"
+        molecule = _sanitized_molecule(sample[0])
+        assert len(molecule.GetSubstructMatches(nitrile)) == 1
+        assert len(molecule.GetSubstructMatches(dithioester)) == 1
+        chain_mass = Descriptors.MolWt(molecule)
+        assert chain_mass == pytest.approx(end + sum(tracked.get(first_id, [])) + sum(tracked.get(second_id, [])), abs=0.05)
+        deviations.append(chain_mass - law.mw_of_count(drawn))
+    assert abs(np.mean(deviations)) < 4 * np.std(deviations, ddof=1) / np.sqrt(len(deviations)), f"{np.mean(deviations):.0f} g/mol off the law"
+
+
+def test_poisson_at_or_below_its_end_groups_draws_no_block_under_a_negative_offset(count_law_draws):
+    """A poisson(Mn) at or below the end-group mass of its object is zero repeat units, also
+    where a negative sequence offset puts the line of its masses below the target. A user
+    mistake: the RAFT multiblock of 3000 g/mol polystyrene and 5000 g/mol PEG methacrylate
+    brush blocks with its 16 kg/mol target typed in kg/mol, poisson(16), far below its
+    221.336 g/mol of end groups. A chain of one polystyrene block is 1000 g/mol lighter than
+    the mean block, so the sequence offset is about -1000 g/mol and the line of the masses
+    starts below zero. Read from that line, the law warned that it draws no block and held
+    0.19 blocks per chain, 1.7 % of the chains with two blocks or more. Every chain is now
+    the shortest one, a single polystyrene block."""
+    smi = RAFT_MULTIBLOCK.replace("poisson(16000)", "poisson(16)") % (*POLYSTYRENE_BLOCK, *PEG_METHACRYLATE_BRUSH_BLOCK)
+    with pytest.warns(CountLawBelowEndGroups):
+        ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
+    end = 68.099 + 153.237  # 2-cyano-2-propyl and dithiobenzoate
+    law = ensemble_creator.get_distributions()[0]
+    assert ensemble_creator._count_law_bindings[0][1] == pytest.approx(end, abs=0.01)
+    assert ensemble_creator._count_law_offsets[0] < -900.0
+    assert law.mean_count() == 0.0
+    assert law.mean_mw() == pytest.approx(end, abs=0.01)
+    polystyrene_id = _object_with_unit_mass(ensemble_creator, 104.152)
+    brush_id = _object_with_unit_mass(ensemble_creator, 100.117 + _built_block_mass(400.0, 44.053))
+    for seed in range(4):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sample = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed), molecule_info=True)
+        assert next(units for sto_gen_id, units in count_law_draws if sto_gen_id == 0) == 0, f"seed {seed}"
+        assert len(sample[4].get(polystyrene_id, [])) == 1 and not sample[4].get(brush_id), f"seed {seed}"
+
+
+def test_multiblock_end_groups_are_its_initiator_and_cap(count_law_draws):
+    """The end-group mass of a caprolactone / lactide multiblock grown from benzyl alcohol is that
+    of its ends, C7H7O and H: 108.140 g/mol. Its chains start with the 2000 g/mol caprolactone
+    block, so one with an odd number of blocks holds 250 g/mol more than count times the mean
+    block of 1750 g/mol; under flory_schulz(0.25) four chains in seven are odd, a sequence
+    offset of +142.857 g/mol. The two were bound together as an end-group mass of 250.997."""
+    ensemble_creator = _quiet_creator(CAPROLACTONE_LACTIDE_MULTIBLOCK % ("2000", "1500", "flory_schulz(0.25)"))
+    assert ensemble_creator._count_law_bindings[0] == (pytest.approx(1750.0, abs=0.01), pytest.approx(107.132 + 1.008, abs=0.005))
+    assert ensemble_creator._count_law_offsets[0] == pytest.approx(250.0 / (2.0 - 0.25), abs=0.01)
+    caprolactone_id = _object_with_unit_mass(ensemble_creator, 114.144)
+    lactide_id = _object_with_unit_mass(ensemble_creator, 72.063)
+    benzyl_ester = Chem.MolFromSmarts("c1ccccc1[CH2][OX2][CX3](=O)")
+    hydroxyl = Chem.MolFromSmarts("[OX2;H1][CX4]")
+    for seed in range(8):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sample = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed), molecule_info=True)
+        drawn = int(_outer_draw(count_law_draws))
+        assert len(sample[4].get(caprolactone_id, [])) == (drawn + 1) // 2, f"seed {seed}"
+        assert len(sample[4].get(lactide_id, [])) == drawn // 2, f"seed {seed}"
+        molecule = _sanitized_molecule(sample[0])
+        assert len(molecule.GetSubstructMatches(benzyl_ester)) == 1
+        assert len(molecule.GetSubstructMatches(hydroxyl)) == 1
+
+
+def test_impossible_nested_count_budget_fails_at_the_first_attempt():
+    """A nested count law only offers the masses of whole repeat units. Under a parent with a
+    mass law, whose target is the budget of its nested objects, a lightest mass above every
+    target the parent can draw makes each chain impossible: the ensemble fails at the first
+    attempt instead of spending its hundred retries. Here the 20 to 30 kg/mol fraction of a
+    caprolactone-lactide multiblock is typed in kg/mol, below the 114 g/mol of one
+    caprolactone unit; typed in g/mol the same string builds."""
+    impossible = _quiet_creator(CAPROLACTONE_LACTIDE_MULTIBLOCK % ("2000", "1500", "uniform(20, 30)"))
+    with pytest.raises(AllZeroSamplingWeights):
+        impossible.sample_mol_graph(rng=np.random.default_rng(0))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(AllZeroSamplingWeights):
+            impossible.create_ensemble(n_samples=5, output_format="smiles", seed=3)
+    assert not [warning for warning in caught if issubclass(warning.category, DiscardedSamplingPaths)]
+
+    fraction = _quiet_creator(CAPROLACTONE_LACTIDE_MULTIBLOCK % ("2000", "1500", "uniform(20000, 30000)"))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        molecules = [g2rins.mol_graph_to_rdkit_mol(graph) for graph in fraction.create_ensemble(n_samples=4, output_format="mol_graph", seed=3)]
+    assert not [warning for warning in caught if issubclass(warning.category, DiscardedSamplingPaths)]
+    assert len(molecules) == 4
+    assert all(18000.0 < Descriptors.MolWt(molecule) < 32000.0 for molecule in molecules)
+
+
+def test_nested_budget_within_roundoff_of_a_block_mass_is_retried_not_fatal():
+    """Constructed, not a polymer, and so an exception to the rule that test inputs are real
+    polymers (the third such case): no chain target is given to 1e-13 g/mol. The static check
+    of nested budgets and the bounded draw must read a budget alike. The draw takes a lattice
+    mass within floating-point roundoff as that mass (2e-13 g/mol at the 114.144 g/mol of one
+    caprolactone unit, some fourteen float spacings). The static check compared the two floats,
+    so a caprolactone-lactide multiblock whose targets all lie from forty spacings to one
+    spacing below that mass was called impossible on every chain. The chains whose target
+    fell within the roundoff were built all the same (seed 1), and any other raised the fatal
+    AllZeroSamplingWeights (seed 0) where only that chain had failed. Both now read the count
+    bounds of the block: the string is not dead, a target out of reach fails its own chain,
+    which an ensemble retries, and one within roundoff builds benzyl 6-hydroxyhexanoate. A
+    range that ends beyond the roundoff stays impossible at the first attempt."""
+    reference = _quiet_creator(CAPROLACTONE_LACTIDE_MULTIBLOCK % ("2000", "1500", "uniform(20000, 30000)"))
+    caprolactone_id = _object_with_unit_mass(reference, 114.144)
+    first_mass = float(reference.get_distributions()[caprolactone_id].first_mw_at_or_above(1.0))
+    assert first_mass == pytest.approx(114.144)
+
+    def spacings_below(steps):
+        mass = first_mass
+        for _ in range(steps):
+            mass = float(np.nextafter(mass, 0.0))
+        return mass
+
+    def multiblock(lower, upper):
+        return _quiet_creator(CAPROLACTONE_LACTIDE_MULTIBLOCK % ("2000", "1500", f"uniform({lower!r}, {upper!r})"))
+
+    creator = multiblock(spacings_below(40), spacings_below(1))
+    assert creator.get_distributions()[0].support_mw() == (spacings_below(40), spacings_below(1))
+    assert creator._statically_empty_nested_mw_sto_gen_ids == frozenset()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(g2rins.exception.EmptyTruncatedDistributionSupport):
+            creator.sample_mol_graph(rng=np.random.default_rng(0))
+        sample = creator.sample_mol_graph(rng=np.random.default_rng(1), molecule_info=True)
+    molecule = _sanitized_molecule(sample[0])
+    assert Descriptors.MolWt(molecule) == pytest.approx(222.284, abs=0.005)
+    assert Chem.MolToSmiles(Chem.RemoveHs(molecule)) == Chem.CanonSmiles("OCCCCCC(=O)OCc1ccccc1")
+
+    out_of_reach = multiblock(spacings_below(80), spacings_below(40))
+    assert out_of_reach._statically_empty_nested_mw_sto_gen_ids == {caprolactone_id}
+    with pytest.raises(AllZeroSamplingWeights):
+        out_of_reach.sample_mol_graph(rng=np.random.default_rng(1))
+
+
+@pytest.mark.parametrize(
+    "smi",
+    [
+        pytest.param(CAPROLACTONE_LACTIDE_MULTIBLOCK % ("0", "1500", "uniform(8000, 12000)"), id="count-law-child-under-a-mass-law"),
+        pytest.param(CAPROLACTONE_LACTIDE_MULTIBLOCK % ("0", "1500", "poisson(10000)"), id="count-law-child-under-a-count-law"),
+        pytest.param(PEG_METHACRYLATE_BRUSH % ("uniform(0.3, 0.5)", "poisson(10000)"), id="mass-law-child-under-a-count-law"),
+    ],
+)
+def test_mandatory_nested_child_below_floor_fails_once(smi, monkeypatch):
+    """In a string with a count law, a nested law that every chain needs and that has no mass at
+    or above the 1 g/mol floor of a nested target fails at the first attempt, whatever its
+    parent. Two user mistakes: a caprolactone-lactide multiblock of 10 kg/mol whose
+    caprolactone block target was left at poisson(0) (the block has no end groups of its own,
+    so its one mass is 0 g/mol), and a PEG methacrylate brush of 10 kg/mol whose side-chain
+    mass was typed in kg/mol, uniform(0.3, 0.5) for 300 to 500 g/mol. Without any count law in
+    the string the second mistake keeps its old error, see
+    test_mass_law_child_below_the_floor_fails_chain_by_chain_without_a_count_law."""
+    creator = _quiet_creator(smi)
+    sample = creator.sample_mol_graph
+    attempts = 0
+
+    def counted_sample(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        return sample(*args, **kwargs)
+
+    monkeypatch.setattr(creator, "sample_mol_graph", counted_sample)
+    with pytest.raises(AllZeroSamplingWeights):
+        creator.create_ensemble(n_samples=1, output_format="smiles", seed=2, max_number_of_discarded_chains=3)
+    assert attempts == 1
+
+
+# Polyether chains that take one of two growth paths: ethylene oxide grows a linear chain and
+# glycidol a hyperbranched polyglycerol, each unit of which opens a second port and so ends one
+# more H. The chain keeps to the monomer a port starts with. Filled with the shares of the two
+# first units and the law of the chain.
+ETHYLENE_OXIDE_UNIT, GLYCIDOL_UNIT = 44.053, 74.079  # C2H4O; C3H6O2 with the H of the port it adds
+POLYETHER_PATHS = "[<1]CCO[>1], [<2]CC(CO[>2])O[>2]"
+GROWTH_PATH_CASES = [
+    pytest.param(
+        # Methoxide adds ethylene oxide or glycidol first.
+        "{[] [<0]CCO[>1]|%s|, [<0]CC(CO[>2])O[>2]|%s|, " + POLYETHER_PATHS + "; CO[>0]; [<0][H], [<1][H], [<2][H] []}|%s|",
+        lambda linear: linear * ETHYLENE_OXIDE_UNIT + (1 - linear) * GLYCIDOL_UNIT,
+        lambda linear: 32.042,  # CH3O and H on either path
+        2000.0,
+        1,
+        id="first-unit",
+    ),
+    pytest.param(
+        # Every chain adds one ethylene oxide; the unit after it is ethylene oxide or glycidol.
+        "{[] [<0]CCO[>3], [<3]CCO[>1]|%s|, [<3]CC(CO[>2])O[>2]|%s|, " + POLYETHER_PATHS + "; CO[>0]; [<0][H], [<1][H], [<2][H], [<3][H] []}|%s|",
+        lambda linear: linear * ETHYLENE_OXIDE_UNIT + (1 - linear) * GLYCIDOL_UNIT,
+        # One unit of a chain on the glycidol path is the ethylene oxide it began with.
+        lambda linear: 32.042 + (1 - linear) * (ETHYLENE_OXIDE_UNIT - GLYCIDOL_UNIT),
+        2000.0,
+        1,
+        id="second-unit",
+    ),
+    pytest.param(
+        # Ethylene glycol grows from both ends, and each end starts with either monomer. A chain
+        # with one glycidol arm grows on that arm in the long run, so only chains with two
+        # ethylene oxide arms add ethylene oxide.
+        "{[] [<0]CCO[>1]|%s|, [<0]CC(CO[>2])O[>2]|%s|, " + POLYETHER_PATHS + "; O([>0])CCO[>0]; [<0][H], [<1][H], [<2][H] []}|%s|",
+        lambda linear: linear**2 * ETHYLENE_OXIDE_UNIT + (1 - linear**2) * GLYCIDOL_UNIT,
+        None,
+        2000.0,
+        2,
+        id="two-port-start",
+    ),
+    pytest.param(
+        # A methoxy-PEG 750 macroinitiator is extended with ethylene oxide or with glycidol
+        # (a linear-hyperbranched block copolymer).
+        "{[] [<0]CCO[>1]|%s|, [<0]CC(CO[>2])O[>2]|%s|, " + POLYETHER_PATHS + "; {[] [<]CCO[>]; CO[>]; [<]}|poisson(750)|[>0]; [<0][H], [<1][H], [<2][H] []}|%s|",
+        lambda linear: linear * ETHYLENE_OXIDE_UNIT + (1 - linear) * GLYCIDOL_UNIT,
+        None,
+        3000.0,
+        1,
+        id="macroinitiator",
+    ),
+]
+
+
+def _atom_counts(molecule):
+    """Atoms of a molecule by element, its implicit hydrogens included, and its hydroxyl groups."""
+    counts = {}
+    hydroxyls = 0
+    for atom in molecule.GetAtoms():
+        counts[atom.GetSymbol()] = counts.get(atom.GetSymbol(), 0) + 1
+        counts["H"] = counts.get("H", 0) + atom.GetTotalNumHs()
+        hydroxyls += atom.GetSymbol() == "O" and atom.GetTotalNumHs(includeNeighbors=True) == 1
+    return counts, hydroxyls
+
+
+@pytest.mark.parametrize(("linear", "branched"), [("0.99", "0.01"), ("0.5", "0.5")])
+@pytest.mark.parametrize(("template", "unit_by_hand", "fixed_by_hand", "target", "linear_hydroxyls"), GROWTH_PATH_CASES)
+def test_count_law_binding_weights_growth_paths_by_their_probability(template, unit_by_hand, fixed_by_hand, target, linear_hydroxyls, linear, branched):
+    """A port of a chain start can end on one of several growth paths, and a chain is on one of
+    them per port. The masses bound to the law are those of each path weighted by the
+    probability of reaching it, when each port of the start reaches its alternatives through a
+    single-file prefix and the start has no more than 64 combinations of paths: at the first
+    repeat unit, after a unit every chain begins with, from each of two ports, or behind a
+    nested initiator. The mean over the paths is no chain: the branching path set the long-run
+    frequencies whatever its share, so with one port in a hundred on the glycidol path a
+    2 kg/mol polyether bound 74.079 g/mol per unit, read 27.0 units per chain and came out at
+    1.2 kg/mol."""
+    share = float(linear)
+    creator = _quiet_creator(template % (linear, branched, f"poisson({target:g})"))
+    unit, end = creator._count_law_bindings[0]
+    fixed = end + creator._count_law_offsets[0]
+    law = creator.get_distributions()[0]
+    assert unit == pytest.approx(unit_by_hand(share), abs=0.005)
+    assert law.mean_count() == pytest.approx((target - fixed) / unit)
+    if fixed_by_hand is not None:
+        assert fixed == pytest.approx(fixed_by_hand(share), abs=0.005)
+        # The same masses whatever the law: a most probable distribution of 50 units on average.
+        flory = _quiet_creator(template % (linear, branched, "flory_schulz(0.02)")).get_distributions()[0]
+        assert flory.mean_mw() == pytest.approx(fixed_by_hand(share) + 50 * unit_by_hand(share), abs=0.05)
+    if linear != "0.99":
+        return
+    n_samples = 300
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        molecules = [g2rins.mol_graph_to_rdkit_mol(graph) for graph in creator.create_ensemble(n_samples=n_samples, output_format="mol_graph", seed=0)]
+    mn = np.mean([Descriptors.MolWt(molecule) for molecule in molecules])
+    assert mn == pytest.approx(target, rel=0.04), f"Mn {mn:.0f} for a target of {target:g}"
+    branched_chains = 0
+    for molecule in molecules:
+        counts, hydroxyls = _atom_counts(molecule)
+        # A saturated polyether, linear or branched: CnH2n+2Om, with one hydroxyl per chain end.
+        assert set(counts) == {"C", "H", "O"} and counts["H"] == 2 * counts["C"] + 2
+        assert hydroxyls >= linear_hydroxyls
+        branched_chains += hydroxyls > linear_hydroxyls
+    assert branched_chains <= 0.06 * n_samples, f"{branched_chains} of {n_samples} chains on the glycidol path"
+
+
+@pytest.mark.parametrize(
+    "smi",
+    [
+        pytest.param("{[] [<0]CCO[>1]|0.95|, [<0]CC[>4]|0.05|, [<1]CCO[>1]; CO[>0]; [<0][H], [<1][H], [<4][H] []}|%s|", id="at-the-first-unit"),
+        pytest.param("{[] [<0]CCO[>1], [<5]OC[>4], [<1]CCO[>1]; CO[>0]|0.95|, C[>5]|0.05|; [<0][H], [<1][H], [<4][H], [<5][H] []}|%s|", id="at-the-start"),
+    ],
+)
+def test_count_law_binding_leaves_out_a_growth_path_that_dies(smi):
+    """A path that dies out holds no chain of the counts beyond its last unit: the sampler
+    rejects those chains, so the masses bound to the law are those of the paths that grow.
+    A methoxide-initiated PEG of 2 kg/mol in which one methoxide in twenty is alkylated before
+    it adds a monomer, written as a first unit without a growing port (ethyl methyl ether) or
+    as a second chain start (dimethyl ether). The lost molecule is in no ensemble. Counted
+    into the repeat-unit mass, it bound 43.3 and 43.4 g/mol per unit and no end groups, and
+    the PEG chains came out 3.6 % and 3.0 % heavy."""
+    creator = _quiet_creator(smi % "poisson(2000)")
+    unit, end = creator._count_law_bindings[0]
+    assert unit == pytest.approx(ETHYLENE_OXIDE_UNIT, abs=0.005)
+    assert end == pytest.approx(32.042, abs=0.005)  # CH3O and H
+    assert creator._count_law_offsets[0] == pytest.approx(0.0, abs=0.005)
+    assert creator.get_distributions()[0].mean_count() == pytest.approx((2000 - 32.042) / ETHYLENE_OXIDE_UNIT, abs=0.01)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        molecules = [g2rins.mol_graph_to_rdkit_mol(graph) for graph in creator.create_ensemble(n_samples=300, output_format="mol_graph", seed=0)]
+    mn = np.mean([Descriptors.MolWt(molecule) for molecule in molecules])
+    assert mn == pytest.approx(2000.0, rel=0.04), f"Mn {mn:.0f} for a target of 2000"
+    for molecule in molecules:
+        counts, hydroxyls = _atom_counts(molecule)
+        # Methoxy-PEG, CH3O(C2H4O)nH: C2n+1 H4n+4 On+1 with at least one ethylene oxide.
+        units = counts["O"] - 1
+        assert units >= 1 and counts == {"C": 2 * units + 1, "H": 4 * units + 4, "O": units + 1} and hydroxyls == 1
+
+
+def test_parent_binds_the_mass_of_a_log_normal_side_chain_above_the_floor():
+    """A nested mass law enters its parent at the mean of the targets drawn for it, which lie
+    above 1 g/mol. A PEG methacrylate brush of 20 kg/mol whose side chains follow
+    log_normal(400, 1.2): nothing of that law lies below the floor, so a repeat unit weighs the
+    methacrylate with its methyl end, 100.117 g/mol, and 400 g/mol of side chain.
+
+    The second law is constructed, not a polymer, and so an exception to the rule that test
+    inputs are real polymers: no side chain has a dispersity of 100. It is what puts mass below
+    the floor (14 % of the draws of log_normal(100, 100) lie below 1 g/mol), so the mean above
+    the floor, 116.426 g/mol, differs from the law's mean of 100 g/mol, and a parent that
+    bound the plain mean would fail here. With the real law the two means are both 400."""
+    creator = _quiet_creator(PEG_METHACRYLATE_BRUSH % ("log_normal(400,1.2)", "poisson(20000)"))
+    assert creator.get_distributions()[1].mean_mw_above(1.0) == pytest.approx(400.0)
+    assert creator._count_law_bindings[0][0] == pytest.approx(100.117 + 400.0, abs=0.005)
+    constructed = _quiet_creator(PEG_METHACRYLATE_BRUSH % ("log_normal(100,100)", "poisson(20000)"))
+    side_chain = constructed.get_distributions()[1]
+    assert side_chain.mean_mw() == pytest.approx(100.0)
+    assert side_chain.mean_mw_above(1.0) == pytest.approx(116.4262032808)
+    assert constructed._count_law_bindings[0][0] == pytest.approx(100.117 + 116.426, abs=0.005)
+
+
+def test_optional_nested_child_below_floor_keeps_viable_chains():
+    """A nested count law without a mass at or above the 1 g/mol floor that only some chains
+    need leaves the other chains to be built. A user mistake: methyl methacrylate chains and
+    PEG methacrylate brush chains of 8 to 12 kg/mol from the same ATRP initiator, written as
+    two chain starts, with the side-chain target of the brush left at poisson(0). A chain that
+    starts as a brush fails at its first side chain; a PMMA chain is sampled."""
+    creator = _quiet_creator(
+        "{[] [<1]CC(C)(C(=O)OC)[>1], [<2]CC(C)(C(=O)O{[>] [<]CCO[>];; [<]}|poisson(0)|C)[>2]; CCOC(=O)C(C)(C)[>1], CCOC(=O)C(C)(C)[>2]; [<1]Br, [<2]Br []}|uniform(8000, 12000)|"
+    )
+    assert creator._statically_empty_nested_mw_sto_gen_ids == {1}
+    outcomes = set()
+    for seed in range(16):
+        try:
+            creator.sample_mol_graph(rng=np.random.default_rng(seed))
+        except g2rins.exception.EmptyTruncatedDistributionSupport:
+            outcomes.add("empty")
+        else:
+            outcomes.add("sampled")
+        if len(outcomes) == 2:
+            break
+    assert outcomes == {"empty", "sampled"}
+
+
+def test_mass_law_child_below_the_floor_fails_chain_by_chain_without_a_count_law(monkeypatch):
+    """A string without any count law keeps the error it always had. A user mistake: a PEG
+    methacrylate brush of 8 to 12 kg/mol whose side-chain mass was typed in kg/mol,
+    uniform(0.3, 0.5) for 300 to 500 g/mol. No side-chain target lies at or above the 1 g/mol
+    floor, so every chain fails at its first side chain and the ensemble raises
+    EmptyTruncatedDistributionSupport once its retries are spent. The static check of nested
+    targets reads the floor only in a string with a count law; read here too, it made this
+    string raise AllZeroSamplingWeights at the first attempt instead."""
+    creator = _quiet_creator(PEG_METHACRYLATE_BRUSH % ("uniform(0.3, 0.5)", "uniform(8000, 12000)"))
+    assert creator._statically_empty_nested_mw_sto_gen_ids == frozenset()
+    sample = creator.sample_mol_graph
+    attempts = 0
+
+    def counted_sample(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        return sample(*args, **kwargs)
+
+    monkeypatch.setattr(creator, "sample_mol_graph", counted_sample)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(g2rins.exception.EmptyTruncatedDistributionSupport):
+            creator.create_ensemble(n_samples=1, output_format="smiles", seed=2, max_number_of_discarded_chains=3)
+    assert attempts > 1
+
+
+def test_count_law_targets_typed_in_kg_per_mol_build_the_shortest_chains():
+    """Count laws that ask for less than one repeat unit are built with one: a parent sees the
+    mass of the chains its nested objects build, so its own target leaves room for them. A
+    caprolactone-lactide multiblock with every target typed in kg/mol (2, 1.5 and 20 for
+    2000, 1500 and 20000 g/mol) warns that the chain target lies below the end groups and
+    returns its shortest chain, benzyl 6-hydroxyhexanoate. Read at their means, the 114 g/mol
+    caprolactone unit never fitted under the parent's 107.132 g/mol and the ensemble failed."""
+    smi = CAPROLACTONE_LACTIDE_MULTIBLOCK % ("2", "1.5", "poisson(20)")
+    with pytest.warns(CountLawBelowEndGroups):
+        ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        molecules = [g2rins.mol_graph_to_rdkit_mol(graph) for graph in ensemble_creator.create_ensemble(n_samples=20, output_format="mol_graph", seed=8)]
+    assert not [warning for warning in caught if issubclass(warning.category, DiscardedSamplingPaths)]
+    assert len(molecules) == 20
+    assert {Chem.MolToSmiles(Chem.RemoveHs(molecule)) for molecule in molecules} == {Chem.CanonSmiles("OCCCCCC(=O)OCc1ccccc1")}
+    assert Descriptors.MolWt(molecules[0]) == pytest.approx(222.284, abs=0.01)
+
+
+def test_nested_objects_of_a_zero_count_parent_follow_their_own_law():
+    """A parent read with zero repeat units still builds one, and a parent that stops on a
+    count sets no mass budget: the nested objects of that one unit are drawn from their own
+    law. A PEG methacrylate brush whose backbone target is typed in kg/mol (10 for 10000
+    g/mol) returns one methacrylate unit between the initiator and Br, with a whole side
+    chain of about nine ethylene oxide units and its methyl end. Cut at the parent's mass, 18
+    of 20 side chains held two ethylene oxide units and ended in a hydroxyl."""
+    smi = PEG_METHACRYLATE_BRUSH % ("poisson(400)", "poisson(10)")
+    with pytest.warns(CountLawBelowEndGroups):
+        ensemble_creator = g2rins.G2rins.make(smi).get_graph_creator().get_ensemble_creator()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        molecules = [g2rins.mol_graph_to_rdkit_mol(graph) for graph in ensemble_creator.create_ensemble(n_samples=20, output_format="mol_graph", seed=8)]
+    assert not [warning for warning in caught if issubclass(warning.category, DiscardedSamplingPaths)]
+    ester = Chem.MolFromSmarts("[CX3](=O)[OX2]")
+    methyl_ether = Chem.MolFromSmarts("[CH3][OX2][CH2]")
+    ethylene_oxide_units = []
+    for molecule in molecules:
+        assert len(molecule.GetSubstructMatches(ester)) == 2  # the initiator and one methacrylate unit
+        assert len(molecule.GetSubstructMatches(methyl_ether)) == 1
+        assert sum(1 for atom in molecule.GetAtoms() if atom.GetSymbol() == "Br") == 1
+        ethylene_oxide_units.append((Descriptors.MolWt(molecule) - 115.152 - 79.904 - 100.117) / 44.053)
+    assert ethylene_oxide_units == pytest.approx(np.round(ethylene_oxide_units), abs=0.01)
+    assert 7.0 < np.mean(ethylene_oxide_units) < 11.0, f"{np.mean(ethylene_oxide_units):.1f} ethylene oxide units per side chain"
+
+
+def _tracked_instances(monkeypatch):
+    """Trackers of the chains sampled while the returned list is alive: the tracker that
+    terminates last is the one that finished the chain (a rollback swaps a copy in)."""
+    trackers = []
+    tracker_class = g2rins.ensemble_creator._StochasticObjectTracker
+    original = tracker_class.terminate
+
+    def recording(tracker, *args, **kwargs):
+        trackers.append(tracker)
+        return original(tracker, *args, **kwargs)
+
+    monkeypatch.setattr(tracker_class, "terminate", recording)
+    return trackers
+
+
+COUNT_KEPT_CASES = [
+    # The object is entered from the atoms before it: its first unit is placed by the global transition.
+    pytest.param(PDMS, id="pdms-entered-from-outside"),
+    # Polystyrene from sec-butyllithium, with the hydrogen end declared inside the object.
+    pytest.param("CCC(C){[>] [<]CC(c1ccccc1)[>]; ; [<][H] []}|poisson(5000)|", id="polystyrene-entered-from-outside-capped"),
+    pytest.param("CCC(C){[>][<]CC(c1ccccc1)[>];;[<]}|poisson(5000)|{[>][<]CC(C)(C(=O)OC)[>];;[<]}|poisson(5000)|[H]", id="polystyrene-block-pmma"),
+    # Four-arm star PEG from pentaerythritol, and hyperbranched polyethylenimine from ammonia: several ports grow at once.
+    pytest.param("{[] [<]CCO[>]; C(CO[>])(CO[>])(CO[>])CO[>]; [<][H] []}|poisson(2000)|", id="four-arm-star-peg"),
+    pytest.param("{[] [<]CCN([>])[>]; N[>]; [<][H] []}|poisson(1500)|", id="hyperbranched-polyethylenimine"),
+    # A nested object inside the repeat unit, and one that starts the chain (the polystyrene grown from it has no count to hold).
+    pytest.param(PEG_METHACRYLATE_BRUSH % ("poisson(400)", "poisson(10000)"), id="peg-methacrylate-brush"),
+    pytest.param(PEG_MACROINITIATOR_POLYSTYRENE, id="peg-macroinitiator"),
+    # Nested objects as the repeat units, alternating from one start.
+    pytest.param(CAPROLACTONE_LACTIDE_MULTIBLOCK % ("2000", "1500", "poisson(8000)"), id="multiblock"),
+    # The same from the two hydroxyls of butanediol. The sampler builds a nested block that both arms
+    # reach as one instance growing on both, so the Mn of its law is that of the two halves together
+    # (2000 and 1500 g/mol per arm here); growth that reaches the live instance again is no further
+    # repeat unit of the parent.
+    pytest.param(CAPROLACTONE_LACTIDE_MULTIBLOCK.replace("c1ccccc1CO[>]", "O([>])CCCCO[>]") % ("4000", "3000", "poisson(16000)"), id="multiblock-from-butanediol"),
+    # Blocks in random order: a nested object that follows itself starts a new instance, whose first unit counts.
+    pytest.param(
+        "{[] [<]{[>] [<]C(=O)CCCCCO[>];; [<]}|poisson(2000)|[>], [<]{[>] [<]C(=O)C(C)O[>];; [<]}|poisson(1500)|[>]; c1ccccc1CO[>]; [<][H] []}|poisson(8000)|",
+        id="multiblock-in-random-order",
+    ),
+    # Three levels: RAFT multiblock (2-cyano-2-propyl dithiobenzoate) of PEG methacrylate brush blocks and polystyrene blocks.
+    pytest.param(
+        "{[] [<]{[>] [<]CC(C)(C(=O)O{[>] [<]CCO[>];; [<]}|poisson(400)|C)[>];; [<]}|poisson(5000)|[>1], [<1]{[>] [<]CC(c1ccccc1)[>];; [<]}|poisson(3000)|[>];"
+        " N#CC(C)(C)[>]; [<,<1]SC(=S)c1ccccc1 []}|poisson(16000)|",
+        id="brush-multiblock-three-levels",
+    ),
+]
+
+
+@pytest.mark.parametrize("smi", COUNT_KEPT_CASES)
+def test_every_count_law_instance_holds_its_drawn_count(monkeypatch, smi):
+    """Every instance of a count-law object, nested ones included, ends with the repeat units
+    drawn for it (one for a zero draw), however the object is entered."""
+    ensemble_creator = _quiet_creator(smi)
+    trackers = _tracked_instances(monkeypatch)
+    checked = 0
+    for seed in range(12):
+        trackers.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            mol_graph = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed))
+        _sanitized_molecule(mol_graph)
+        tracker = trackers[-1]
+        for instance in tracker._stochastic_atom_id_to_gen_id:
+            target = tracker.target_units(instance)
+            if target is not None:
+                checked += 1
+                assert tracker.placed_units(instance) == max(target, 1), f"seed {seed}, instance {instance}"
+    assert checked >= 12
+
+
+def test_object_entered_from_outside_builds_the_drawn_units(count_law_draws):
+    """Counted from the molecule itself: a PDMS of 2 kg/mol holds the dimethylsiloxane units
+    drawn for it between its butyl start and its trimethylsilyl end (the first of them is
+    placed by the transition from the atoms before the object)."""
+    ensemble_creator = _quiet_creator(PDMS)
+    for seed in range(25):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            mol_graph = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed))
+        silicon = sum(1 for _node, data in mol_graph.nodes(data=True) if data.get("atomic_num") == 14)
+        assert silicon - 1 == _outer_draw(count_law_draws), f"seed {seed}"  # the end group holds one silicon
+
+
+# String, the Poisson objects whose chains all start from a nested object, and the chains to sample.
+GROWN_FROM_A_NESTED_OBJECT_CASES = [
+    pytest.param(ABC_TRIBLOCK, {0, 1}, 8, id="abc-triblock"),
+    pytest.param(PLURONIC % ("440", "2200"), {0}, 25, id="peo-ppo-peo-model-triblock"),
+    pytest.param(PEG_MACROINITIATOR_POLYSTYRENE, {0}, 25, id="peg-macroinitiator"),
+    # A user mistake, kept for the limit it shows: the nested target is cut at the target of its parent.
+    pytest.param(OVERLAPPING_PEG_PPO_DIBLOCK, {0}, 40, id="overlapping-peg-ppo-diblock"),
+]
+
+
+@pytest.mark.parametrize(("smi", "grown_from_nested", "chains"), GROWN_FROM_A_NESTED_OBJECT_CASES)
+def test_poisson_object_grown_from_a_nested_object_reaches_the_mass_of_its_count(monkeypatch, smi, grown_from_nested, chains):
+    """The law of a Poisson object whose chains all start from a nested object, and whose repeat
+    units hold no nested object, is that of everything grown up to its level. Its nested
+    initiator differs in mass from chain to chain, so the chain is grown to the molecular
+    weight of the count drawn for it, as under a mass law: it ends within
+    one repeat unit of that target (or with the single unit a chain holds at least), and the
+    target limits the one of the nested object. Stopped on the count of its own units instead,
+    the whole chain added the spread of its blocks: the PEO-b-PHEMA-b-PtBA triblock had a
+    dispersity of 1.010 where poisson(10000) gives 1.005, and the lengths of its PEO and PHEMA
+    blocks lost their correlation (0.00 for -0.51). Every other count-law object in the string
+    still holds the count drawn for it."""
+    ensemble_creator = _quiet_creator(smi)
+    assert set(ensemble_creator._count_law_bindings) - ensemble_creator._counted_units.count_stopped == grown_from_nested
+    trackers = _tracked_instances(monkeypatch)
+    for seed in range(chains):
+        trackers.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            mol_graph = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed))
+        molecule = _sanitized_molecule(mol_graph)
+        tracker = trackers[-1]
+        target_mass, built_mass = tracker.sto_atom_id_expected_molw, tracker.sto_atom_id_actual_molw
+        for instance, sto_gen_id in tracker._stochastic_atom_id_to_gen_id.items():
+            parents = tracker.parent_map.get(instance, [])
+            if parents and tracker._stochastic_atom_id_to_gen_id[parents[-1]] in grown_from_nested:
+                assert target_mass[instance] <= target_mass[parents[-1]], f"seed {seed}, instance {instance}"
+            if sto_gen_id in grown_from_nested:
+                assert tracker.target_units(instance) is None
+                unit_mass = ensemble_creator._count_law_bindings[sto_gen_id][0]
+                assert abs(built_mass[instance] - target_mass[instance]) < unit_mass or tracker.placed_units(instance) <= 1, f"seed {seed}, instance {instance}"
+                if not parents:
+                    assert built_mass[instance] == pytest.approx(Descriptors.MolWt(molecule), abs=0.01)
+            elif tracker.target_units(instance) is not None:
+                assert tracker.placed_units(instance) == max(tracker.target_units(instance), 1), f"seed {seed}, instance {instance}"
+
+
+def test_poisson_blocks_grown_from_a_nested_block_follow_the_law_of_the_whole_chain():
+    """Pluronic P123, poly(ethylene oxide) grown from both ends of a poly(propylene oxide) block
+    of 4080 g/mol to 5800 g/mol in all: poisson(5800) is the law of the whole chain, with the
+    spread of its 39 ethylene oxide units (275 g/mol), whatever the central block weighs, so a
+    chain with a heavy central block holds fewer ethylene oxide units. With the ethylene oxide
+    units counted on their own, the whole chain also carried the spread of the central block
+    (483 g/mol): 556 g/mol in all, and no correlation between the two."""
+    ensemble_creator = _quiet_creator(PLURONIC % ("4080", "5800"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble = ensemble_creator.create_ensemble(n_samples=50, output_format="smiles", ensemble_info=True, seed=3)
+    whole = np.asarray(ensemble.mol_weights[0], dtype=float)
+    central = np.asarray(ensemble.mol_weights[1], dtype=float)
+    assert len(whole) == len(central) == 50
+    law = ensemble_creator.get_distributions()[0]
+    law_spread = np.sqrt(law.mean_count()) * 44.053
+    assert law_spread == pytest.approx(275.0, abs=1.0)
+    assert abs(whole.mean() - 5800.0) < 4 * law_spread / np.sqrt(len(whole)), f"Mn {whole.mean():.0f} g/mol"
+    assert 0.7 * law_spread < whole.std(ddof=1) < 1.4 * law_spread, f"spread {whole.std(ddof=1):.0f} g/mol"
+    # The tracked masses are those of the molecules returned.
+    assert [Descriptors.MolWt(Chem.MolFromSmiles(chain)) for chain in ensemble.chains] == pytest.approx(whole, abs=0.05)
+    assert np.corrcoef(central, whole - central)[0, 1] < -0.6
+
+
+def test_flory_schulz_object_grown_from_a_nested_object_holds_its_drawn_count(count_law_draws):
+    """A flory_schulz law is one of the object's own repeat units, so the object stops on its
+    count also where its chains start from a nested object. PMMA grown from a methoxy-PEG 2000
+    macro-azo initiator holds the methyl methacrylate units drawn for it, in one block. Grown
+    to the mass of the count instead, a chain whose target the PEG block had already met got a
+    second PMMA block or none: 11 second blocks and 7 chains without a methacrylate unit in
+    600 chains."""
+    ensemble_creator = _quiet_creator(PEG_AZO_MACROINITIATOR_PMMA)
+    assert ensemble_creator._counted_units.count_stopped == set(ensemble_creator._count_law_bindings) == {0, 1}
+    methacrylate = Chem.MolFromSmarts("[$([CX4][CH3])]C(=O)O[CH3]")  # one per unit, the hydrogen-capped last one included
+    for seed in range(40):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        assert [sto_gen_id for sto_gen_id, _units in count_law_draws].count(0) == 1, f"seed {seed}"
+        assert len(molecule.GetSubstructMatches(methacrylate)) == _outer_draw(count_law_draws), f"seed {seed}"
+
+
+def test_brush_grown_from_a_nested_object_keeps_the_methyl_end_of_every_side_chain(count_law_draws):
+    """A Poisson object whose repeat units carry a nested object stops on its count also where its
+    chains start from a nested object: a mass target would cut the targets of the nested objects.
+    In a poly(PEG methyl ether methacrylate) brush grown from a methoxy-PEG 2000 macroinitiator
+    the backbone holds the methacrylate units drawn for it and every side chain ends in its
+    methyl group."""
+    ensemble_creator = _quiet_creator(PEG_MACROINITIATOR_PEG_METHACRYLATE_BRUSH)
+    assert ensemble_creator._counted_units.count_stopped == set(ensemble_creator._count_law_bindings) == {0, 1, 2}
+    ester = Chem.MolFromSmarts("[CX3](=O)[OX2]")
+    methyl_ether = Chem.MolFromSmarts("[CH3][OX2][CH2]")
+    for seed in range(12):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        side_chains = len(molecule.GetSubstructMatches(ester)) - 1  # the linker of the macroinitiator holds one ester
+        assert side_chains == _outer_draw(count_law_draws), f"seed {seed}"
+        assert len(molecule.GetSubstructMatches(methyl_ether)) == side_chains + 1, f"seed {seed}"  # the PEG block starts with one more
+        assert sum(1 for atom in molecule.GetAtoms() if atom.GetSymbol() == "Br") == 1, f"seed {seed}"
+
+
+def test_chains_from_a_small_and_a_nested_initiator_hold_the_drawn_count_alike(count_law_draws):
+    """An object that starts from a small initiator in some chains and from a nested object in
+    the others stops on its count in both. PMMA grown in one pot from ethyl 2-bromoisobutyrate
+    and from a methoxy-PEG 5000 macroinitiator, poisson(10000): every chain holds the methyl
+    methacrylate units drawn for it, about 74, whichever initiator it started from. Grown to
+    the mass of the count instead, the chains of the two kinds differed by the PEG block: 99.6
+    units from the small initiator and 49.3 from the macroinitiator in 200 chains."""
+    ensemble_creator = _quiet_creator(PMMA_FROM_TWO_INITIATORS)
+    assert ensemble_creator._counted_units.count_stopped == set(ensemble_creator._count_law_bindings) == {0, 1}
+    methacrylate = Chem.MolFromSmarts("[$([CX4][CH3])]C(=O)O[CH3]")
+    ethylene_oxide = Chem.MolFromSmarts("[CH2][OX2][CH2]")
+    units = {True: [], False: []}  # with and without the PEG block
+    for seed in range(30):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        placed = len(molecule.GetSubstructMatches(methacrylate))
+        assert placed == _outer_draw(count_law_draws), f"seed {seed}"
+        units[molecule.HasSubstructMatch(ethylene_oxide)].append(placed)
+    assert min(len(units[True]), len(units[False])) >= 8
+    assert abs(np.mean(units[True]) - np.mean(units[False])) < 10, f"{np.mean(units[True]):.1f} and {np.mean(units[False]):.1f} units"
+
+
+def test_chains_from_two_nested_initiators_hold_the_drawn_count_alike(count_law_draws):
+    """An object whose chains start from two different nested objects stops on its count, as one
+    that also starts from a small initiator does. PMMA grown in one pot from a methoxy-PEG 750
+    and a methoxy-PEG 5000 macroinitiator, poisson(10000): every chain holds the methyl
+    methacrylate units drawn for it, about 70, on either macroinitiator. Grown to the mass of the
+    count instead, the chains on the heavier macroinitiator held fewer units: 91.8 on the PEG 750
+    and 49.8 on the PEG 5000 in 120 chains."""
+    ensemble_creator = _quiet_creator(PMMA_FROM_A_SHORT_AND_A_LONG_PEG_MACROINITIATOR)
+    assert ensemble_creator._counted_units.count_stopped == set(ensemble_creator._count_law_bindings) == {0, 1, 2}
+    methacrylate = Chem.MolFromSmarts("[$([CX4][CH3])]C(=O)O[CH3]")
+    ether = Chem.MolFromSmarts("[CH2][OX2][CH2]")
+    units = {True: [], False: []}  # on the PEG 5000 and on the PEG 750 macroinitiator
+    for seed in range(30):
+        count_law_draws.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
+        placed = len(molecule.GetSubstructMatches(methacrylate))
+        assert placed == _outer_draw(count_law_draws), f"seed {seed}"
+        units[len(molecule.GetSubstructMatches(ether)) > 50].append(placed)  # about 15 and 110 ether links
+    assert min(len(units[True]), len(units[False])) >= 8
+    assert abs(np.mean(units[True]) - np.mean(units[False])) < 10, f"{np.mean(units[True]):.1f} and {np.mean(units[False]):.1f} units"
+
+
+def test_count_law_parent_sets_no_mass_budget_for_nested_units():
+    """A parent that stops on a count does not cut the targets of its nested objects at the
+    mass that count stands for. In a caprolactone-lactide multiblock of two blocks per chain
+    on average, half the chains hold a single caprolactone block, which still follows its own
+    poisson(2000). Cut at the parent's one-block mass, the caprolactone blocks of 300 chains
+    averaged 1804 g/mol, nine standard errors below their law."""
+    ensemble_creator = _quiet_creator(CAPROLACTONE_LACTIDE_MULTIBLOCK % ("2000", "1500", "flory_schulz(0.5)"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ensemble = ensemble_creator.create_ensemble(n_samples=200, output_format="smiles", ensemble_info=True, seed=1)
+    law = ensemble_creator.get_distributions()
+    for sto_gen_id in (0, 1, 2):
+        masses = np.asarray(ensemble.mol_weights[sto_gen_id], dtype=float)
+        assert abs(masses.mean() - law[sto_gen_id].mean_mw()) < 4 * masses.std(ddof=1) / np.sqrt(len(masses)), f"object {sto_gen_id}: {masses.mean():.0f} g/mol"
+
+
+def test_count_law_estimate_survives_a_law_without_a_mean():
+    """A mass law with its bounds in the wrong order (uniform(600, 300) for the side chains of
+    a PEG methacrylate brush) has no mean: the estimate must not wait for a repeat-unit count
+    it can never reach. The sampler is the one that reports the law."""
+    ensemble_creator = _quiet_creator(PEG_METHACRYLATE_BRUSH % ("uniform(600, 300)", "poisson(10000)"))
+    assert 0 in ensemble_creator._count_law_bindings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(RuntimeError, match="NaN distribution support"):
+            ensemble_creator.sample_mol_graph(rng=np.random.default_rng(0))
+
+
+def test_open_port_without_an_end_group_takes_its_hydrogens():
+    """An open port no level caps ends with the hydrogens of its atom, which belong to the mass
+    a repeat unit adds. Hyperbranched polyethylenimine grown from ammonia and written without
+    end groups: every aziridine unit adds its C2H5N, 43.069 g/mol, and the chain start is
+    ammonia, 17.031 g/mol (42.061 and 16.023 without those hydrogens)."""
+    ensemble_creator = _quiet_creator("{[] [<]CCN([>])[>]; N[>]; []}|poisson(1500)|")
+    assert ensemble_creator._count_law_bindings[0] == (pytest.approx(43.069, abs=0.01), pytest.approx(17.031, abs=0.01))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        molecules = [g2rins.mol_graph_to_rdkit_mol(graph) for graph in ensemble_creator.create_ensemble(n_samples=5, output_format="mol_graph", seed=0)]
+    aziridine_units = [(Descriptors.MolWt(molecule) - 17.031) / 43.069 for molecule in molecules]
+    assert aziridine_units == pytest.approx(np.round(aziridine_units), abs=0.01)
+    assert all({atom.GetSymbol() for atom in molecule.GetAtoms()} <= {"C", "H", "N"} for molecule in molecules)

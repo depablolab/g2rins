@@ -50,8 +50,8 @@
   "C{[>][<|0 0 0 1|]C[C@H](C)[>|0 0 1 0|], [<|0 1 0 0|]C[C@@H](C)[>|1 0 0 0|];; [<]}|poisson(900)|[H]": {
     "id": "syndiotactic-polypropylene"
   },
-  "C{[>][<|3|]C[C@H](C)[>|3|], [<]C[C@@H](C)[>];; [<]}|poisson(900)|[H]": {
-    "id": "weighted-tacticity"
+  "C{[>][<]/C=C/[>];;[<]}|poisson(900)|[H]": {
+    "id": "trans-polyacetylene"
   },
   "N#CC(C)(C){[$][$]CC(C(=O)OC)[$];;[$]}|poisson(1000)|{[$][$]CC(C(=O)OC)[$];;[$]}|poisson(1000)|C(C)(C)C#N": {
     "id": "symmetric-diblock"
