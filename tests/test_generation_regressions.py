@@ -211,12 +211,13 @@ def test_unit_id_deterministic():
 def test_undershoot_snapshot_contract():
     """termination_flag=1 chains are guaranteed undershoot exactly when no
     UndershootSnapshotMissed warning fires; for a plain linear chain the
-    adaptive lookahead must never miss."""
+    adaptive lookahead must never miss. The law is a mass law: an object
+    that stops on a count takes no snapshot."""
     from g2rins.exception import UndershootSnapshotMissed
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        ensemble_creator = g2rins.G2rins.make("C{[>][<]CC(C)[>];;[<]}|poisson(900)|[H]").get_graph_creator().get_ensemble_creator()
+        ensemble_creator = g2rins.G2rins.make(_mass_law("C{[>][<]CC(C)[>];;[<]}|poisson(900)|[H]")).get_graph_creator().get_ensemble_creator()
     for seed in SEEDS:
         _reset_rngs(seed)
         with warnings.catch_warnings(record=True) as caught_warnings:
@@ -3544,6 +3545,14 @@ COUNT_LAW_BINDING_CASES = [
         id="linear",
     ),
     pytest.param(
+        # Styrene-d8 from sec-butyllithium: the unit C8D8 weighs 112.20 with the isotopes as written, not 104.15.
+        "{[] [<]C([2H])([2H])C([2H])(c1c([2H])c([2H])c([2H])c([2H])c1[2H])[>]; CCC(C)[>]; [<][H] []}|poisson(5000)|",
+        {0: (112.201, 58.124)},
+        0.05,
+        0.05,
+        id="styrene-d8",
+    ),
+    pytest.param(
         # Alternative initiators: a chain starts at one of them, with the
         # sampler's start weights (here the molar amounts), so the end mass is
         # their mean mass (0.8 CH3O + 0.2 C2H5O) plus the caps of one initiator.
@@ -4090,6 +4099,31 @@ def test_count_law_counts_a_unit_in_pieces_once(count_law_draws, smi, own_atoms,
             warnings.simplefilter("ignore")
             molecule = _sanitized_molecule(ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed)))
         assert len(molecule.GetSubstructMatches(pattern, maxMatches=10000)) - on_ends == per_unit * _outer_draw(count_law_draws), f"seed {seed}"
+
+
+def test_joined_blocks_hold_their_own_drawn_count(monkeypatch):
+    """PEG-block-PPG methacrylate by ATRP: the PPG block opens at a forced transition out of the
+    PEG block. Its first unit counts like every other, and under a backbone that stops on a count
+    neither block is drawn under a mass limit. The units are read off the finished chain, because
+    the tracker's own count is what a missing count would leave short."""
+    draws = {}
+    tracker_class = g2rins.ensemble_creator._StochasticObjectTracker
+    original = tracker_class._draw_count_target
+
+    def recording(tracker, sto_atom_id, sto_gen_id, lower=None, upper=None):
+        mass = original(tracker, sto_atom_id, sto_gen_id, lower=lower, upper=upper)
+        if sto_gen_id > 0:
+            draws[sto_atom_id] = (max(tracker.target_units(sto_atom_id), 1), upper)
+        return mass
+
+    monkeypatch.setattr(tracker_class, "_draw_count_target", recording)
+    ensemble_creator = _quiet_creator("{[] [<]CC(C)(C(=O)O{[>] [<]CCO[>];; [<]}|poisson(400)|{[>] [<]CC(C)O[>];; [<]}|poisson(400)|C)[>]; CCOC(=O)C(C)(C)[>]; [<]Br []}|poisson(10000)|")
+    for seed in range(8):
+        draws.clear()
+        mol_graph = ensemble_creator.sample_mol_graph(rng=np.random.default_rng(seed))
+        owners = [owner for owner, _unit in {(data["owner_sto_atom_id"], data["unit_index"]) for _node, data in mol_graph.nodes(data=True)}]
+        assert draws and {limit for _units, limit in draws.values()} == {np.inf}, f"seed {seed}"
+        assert {block: owners.count(block) for block in draws} == {block: units for block, (units, _limit) in draws.items()}, f"seed {seed}"
 
 
 def test_count_law_zero_draw_builds_one_repeat_unit(count_law_draws):
@@ -4904,13 +4938,11 @@ def test_flory_schulz_object_grown_from_a_nested_object_holds_its_drawn_count(co
 
 
 def test_brush_grown_from_a_nested_object_keeps_the_methyl_end_of_every_side_chain(count_law_draws):
-    """A repeat unit that carries a nested object is finished on a level that reached its count
-    (test_last_repeat_unit_keeps_the_atoms_after_its_nested_object), so a Poisson object with
-    such units stops on its count also where its chains start from a nested object. In a
-    poly(PEG methyl ether methacrylate) brush grown from a methoxy-PEG 2000 macroinitiator the
-    backbone holds the methacrylate units drawn for it and every side chain ends in its methyl
-    group. Grown to the mass of the count instead, 48 of 100 chains had a side chain whose
-    methyl end was replaced by the end group of the backbone."""
+    """A Poisson object whose repeat units carry a nested object stops on its count also where its
+    chains start from a nested object: a mass target would cut the targets of the nested objects.
+    In a poly(PEG methyl ether methacrylate) brush grown from a methoxy-PEG 2000 macroinitiator
+    the backbone holds the methacrylate units drawn for it and every side chain ends in its
+    methyl group."""
     ensemble_creator = _quiet_creator(PEG_MACROINITIATOR_PEG_METHACRYLATE_BRUSH)
     assert ensemble_creator._counted_units.count_stopped == set(ensemble_creator._count_law_bindings) == {0, 1, 2}
     ester = Chem.MolFromSmarts("[CX3](=O)[OX2]")

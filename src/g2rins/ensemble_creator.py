@@ -1409,8 +1409,8 @@ def _bind_count_laws(generative_graph, distributions, static_components, node_to
             # like an object with a mass law. Every other object stops on the count itself, with a nested initiator
             # too: a flory_schulz law is one of the object's own repeat units, chains that start from different
             # initiators (one of this level and a nested one, or two nested ones) share one count, and a nested
-            # object in or as a repeat unit needs the count stop (the sampler places the atoms after it only on a
-            # level that reached its count, and a mass target would cut the targets of nested repeat units).
+            # object in or as a repeat unit needs the count stop (a mass target would cut the targets of nested
+            # repeat units).
             chain_starts = [start for (level, start), share in start_share.items() if level == sto_id and share > 0]
             grows_to_its_mass = isinstance(distribution, Poisson) and len(chain_starts) == 1 and chain_starts[0][0] == "child" and not (placed_children or carried_children)
             if not grows_to_its_mass:
